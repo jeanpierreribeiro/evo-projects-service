@@ -19,8 +19,6 @@ export async function verifyJwtToken(token: string, secretOverride?: string): Pr
     config.jwtSecret,
     process.env.DOORKEEPER_JWT_SECRET_KEY,
     process.env.JWT_SECRET_KEY,
-    '31d3e2bad5344fd64d2bd6e1b3b6599d295fe81dfe2a9e16c2abccb368aa0ce9',
-    '2fa2df2c27d66df5b41a8f9cf3558bbf2a3301a26832439be812ef9f0d1994b2',
   ].filter((s): s is string => Boolean(s && s.length >= 32));
 
   const uniqueSecrets = Array.from(new Set(candidateSecrets));
