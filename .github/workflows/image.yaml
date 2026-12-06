@@ -1,0 +1,117 @@
+name: Imagem Docker (GHCR)
+
+# Constrói o Dockerfile da raiz e publica em
+# ghcr.io/<owner>/evo-projects-service usando o GITHUB_TOKEN.
+#
+# Tags geradas:
+#   push em master/main    -> :latest e :sha-<curto>
+#   push de tag v*         -> :<versao> (e :<major>.<minor>) e :sha-<curto>
+#   workflow_dispatch      -> :sha-<curto>
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Um build por ref; um push novo cancela o anterior ainda em andamento.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Verificação antes do build: typecheck pelo script "build" (prisma generate
+  # + tsc) e as suítes de teste que não precisam de banco.
+  # O script "test" completo (pnpm test) precisa de um Postgres de
+  # desenvolvimento já populado — as suítes de integração leem o workspace
+  # "operacao-principal", que não existe num banco vazio. Essas suítes ficam
+  # de fora aqui e continuam rodando localmente (ver HANDOFF).
+  test:
+    name: Typecheck e testes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Mesma versão de pnpm e Node do Dockerfile (node:22-alpine + pnpm).
+      - name: pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+          run_install: false
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Instalar dependências
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (prisma generate + tsc)
+        run: pnpm run build
+
+      - name: Testes sem banco
+        run: |
+          pnpm exec vitest run \
+            --exclude 'test/{attachments,column-reorder-concurrency,crm-resolution,custom-fields-time-metrics,dates-timezone-estimates,idempotency-general,labels-columns-numbering,lifecycle-transfer,mcp-server,member-admin-concurrency,public-shares,relations-cycle-detection,task-version-concurrency,transactional-audit-rollback}.test.ts'
+
+  build:
+    name: Build e push (linux/amd64)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GHCR exige nome de imagem em minúsculas.
+      - name: Nome da imagem
+        id: image
+        shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "name=ghcr.io/${OWNER,,}/evo-projects-service" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login no GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Metadados (tags e labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=Serviço de projetos (multi-workspace, gantt e validação de tarefas) do DorsalCRM
+
+      - name: Build e push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=linux/amd64
+          cache-to: type=gha,scope=linux/amd64,mode=max
