@@ -19,6 +19,7 @@ import { parsePaginationParams, buildCursorResponse, PaginationResult } from '..
 import { parseCivilDate, formatCivilDate } from '../utils/dates.js';
 import { withProjectLock, withColumnsLock, withTransaction } from '../db/tx.js';
 import { wouldCreateBlockCycle } from '../utils/cycles.js';
+import { fireTaskColumnChange, fireTaskEvent } from '../ritmo/task-events.js';
 
 export class TaskService {
   static async listByProject(
@@ -349,6 +350,9 @@ export class TaskService {
       return fullTask;
     });
 
+    // Rítmo: tarefa criada já com contato do CRM vinculado (D8b)
+    fireTaskEvent('TASK_CREATED', task.id);
+
     return toTaskInternalDTO(task);
   }
 
@@ -579,6 +583,11 @@ export class TaskService {
 
       await ShareService.touchPublicContent(existing.id);
 
+      // Rítmo: atualização que troca de coluna pode concluir ou reabrir a tarefa (D8b)
+      if (data.columnId !== undefined && data.columnId !== existing.columnId) {
+        fireTaskColumnChange(existing.id, existing.columnId);
+      }
+
       return toTaskInternalDTO(updated);
     } catch (err: any) {
       if (err.code === 'P2025') {
@@ -722,6 +731,11 @@ export class TaskService {
     );
 
     await ShareService.touchPublicContent(existing.id);
+
+    // Rítmo: movimento entre colunas pode concluir ou reabrir a tarefa (D8b)
+    if (existing.columnId !== targetColumnId) {
+      fireTaskColumnChange(existing.id, existing.columnId);
+    }
 
     return toTaskInternalDTO(updated);
   }
@@ -1523,6 +1537,9 @@ export class TaskService {
         crmConversationId: crmContext.crmConversationId?.trim() || null,
       },
     });
+
+    // Rítmo: vínculo com contato do CRM criado depois da tarefa (D8b)
+    fireTaskEvent('TASK_LINKED', task.id);
 
     return link;
   }

@@ -5,6 +5,7 @@ import { withTransaction, withProjectLock } from '../db/tx.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, ForbiddenError } from '../errors/app-error.js';
 import { toTaskInternalDTO } from '../dto/task-dto.js';
+import { fireTaskColumnChange } from '../ritmo/task-events.js';
 
 export interface TransferPreviewResult {
   taskId: string;
@@ -351,6 +352,9 @@ export class TransferService {
 
       return updated;
     });
+
+    // Rítmo: a transferência também troca de coluna e pode entrar ou sair de uma coluna de conclusão (D8b)
+    fireTaskColumnChange(task.id, task.columnId);
 
     return toTaskInternalDTO(updatedTask);
   }
