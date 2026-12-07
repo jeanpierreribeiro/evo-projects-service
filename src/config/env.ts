@@ -30,6 +30,12 @@ export const envSchema = z.object({
   SHARE_PIN_PEPPER: z.string().min(16).default('jpros-share-pin-pepper-secret-2026-secure'),
   PUBLIC_BASE_URL: z.string().url().default('http://localhost:5173'),
 
+  // Rítmo (D8b): eventos de tarefa com contato do CRM vinculado. Opcionais —
+  // sem RITMO_ENABLED=true ou sem RITMO_WRITE_KEY nada é enviado e nada falha.
+  RITMO_ENABLED: z.string().optional(),
+  RITMO_API_URL: z.string().optional(),
+  RITMO_WRITE_KEY: z.string().optional(),
+
   // Feature flags (default false per section 14.1 item 7)
   PROJECTS_MCP_ENABLED: z.string().transform((v) => v === 'true' || v === '1').default('false'),
   PROJECTS_SHARING_ENABLED: z.string().transform((v) => v === 'true' || v === '1').default('false'),
@@ -58,6 +64,9 @@ const parsed = envSchema.safeParse({
   SHARE_SESSION_TTL_MINUTES: process.env.SHARE_SESSION_TTL_MINUTES,
   SHARE_PIN_PEPPER: process.env.SHARE_PIN_PEPPER,
   PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+  RITMO_ENABLED: process.env.RITMO_ENABLED,
+  RITMO_API_URL: process.env.RITMO_API_URL,
+  RITMO_WRITE_KEY: process.env.RITMO_WRITE_KEY,
   PROJECTS_MCP_ENABLED: process.env.PROJECTS_MCP_ENABLED,
   PROJECTS_SHARING_ENABLED: process.env.PROJECTS_SHARING_ENABLED,
   PROJECTS_UPLOADS_ENABLED: process.env.PROJECTS_UPLOADS_ENABLED,
@@ -88,6 +97,10 @@ export const config = {
   shareSessionTtlMinutes: env.SHARE_SESSION_TTL_MINUTES,
   sharePinPepper: env.SHARE_PIN_PEPPER,
   publicBaseUrl: env.PUBLIC_BASE_URL.replace(/\/$/, ''),
+  // Rítmo (D8b): só "true" liga; qualquer outro valor desliga
+  ritmoEnabled: (env.RITMO_ENABLED || '').trim() === 'true',
+  ritmoApiUrl: (env.RITMO_API_URL || 'http://evo-ritmo:3004/api/v1/ritmo').trim(),
+  ritmoWriteKey: (env.RITMO_WRITE_KEY || '').trim(),
   projectsMcpEnabled: env.PROJECTS_MCP_ENABLED,
   projectsSharingEnabled: env.PROJECTS_SHARING_ENABLED,
   projectsUploadsEnabled: env.PROJECTS_UPLOADS_ENABLED,
