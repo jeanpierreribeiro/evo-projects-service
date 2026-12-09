@@ -1,7 +1,7 @@
 {
   "name": "evo-projects-service",
   "version": "1.0.0",
-  "description": "Headless projects, multi-workspace, gantt and task validation service for jprOS (Kaneo Engine)",
+  "description": "Headless projects, multi-workspace, gantt and task validation service for DorsalCRM (Kaneo Engine)",
   "main": "dist/server.js",
   "type": "module",
   "scripts": {
@@ -19,11 +19,11 @@
     "projects",
     "kaneo",
     "gantt",
-    "jpros",
+    "dorsalcrm",
     "kanban",
     "workspace"
   ],
-  "author": "jprOS",
+  "author": "DorsalCRM",
   "license": "MIT",
   "dependencies": {
     "@fastify/cookie": "^11.1.3",

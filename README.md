@@ -1,6 +1,6 @@
-# evo-projects-service (jprOS Projects Submodule)
+# evo-projects-service (DorsalCRM Projects Submodule)
 
-Microsserviço de **Gestão de Projetos, Multi-Workspace, Dashboard Central, Notificações Privadas (Inbox), Visões Operacionais (Kanban, Lista, Gantt, Calendário e Backlog), Anexos Seguros, Campos Personalizados, Apontamentos de Horas e Compartilhamento de Leitura por PIN** para o ecossistema **jprOS**.
+Microsserviço de **Gestão de Projetos, Multi-Workspace, Dashboard Central, Notificações Privadas (Inbox), Visões Operacionais (Kanban, Lista, Gantt, Calendário e Backlog), Anexos Seguros, Campos Personalizados, Apontamentos de Horas e Compartilhamento de Leitura por PIN** para o ecossistema **DorsalCRM**.
 
 ---
 
