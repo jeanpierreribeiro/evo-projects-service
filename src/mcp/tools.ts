@@ -72,7 +72,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'create_task',
-    description: 'Cria uma nova tarefa em um projeto do jprOS com destino validado e suporte a idempotência.',
+    description: 'Cria uma nova tarefa em um projeto do DorsalCRM com destino validado e suporte a idempotência.',
     inputSchema: {
       type: 'object',
       properties: {
