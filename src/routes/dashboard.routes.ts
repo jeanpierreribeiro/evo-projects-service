@@ -4,6 +4,7 @@ import { ProjectService } from '../services/project.service.js';
 import { ActivityService } from '../services/activity.service.js';
 import { authMiddleware } from '../middlewares/auth.middleware.js';
 import { AccessService } from '../services/access.service.js';
+import { WorkspaceService } from '../services/workspace.service.js';
 
 export async function dashboardRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', authMiddleware);
@@ -23,6 +24,7 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       const { workspaceId } = request.params as { workspaceId: string };
       const actor = request.actor!;
 
+      await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
       await AccessService.assertCan(actor, 'read_dashboard', { workspaceId });
 
       // 1. Projects with progress %
@@ -141,6 +143,7 @@ export async function dashboardRoutes(fastify: FastifyInstance) {
       const actor = request.actor!;
       const query = request.query as any;
 
+      await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
       await AccessService.assertCan(actor, 'read_dashboard', { workspaceId });
       return ActivityService.listPaginatedByWorkspace(workspaceId, query);
     }

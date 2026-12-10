@@ -22,14 +22,35 @@ function slugify(text: string): string {
 
 export class WorkspaceService {
   /**
+   * Visibilidade do workspace: a exclusão lógica o torna inexistente para as rotas.
+   * O registro continua no banco (soft delete, com `deletedAt`/`deletedById`/`deletionReason`),
+   * mas tudo que depende do workspace — projetos, painel, atividades, membros, minhas
+   * tarefas, listagem — responde 404 como recurso inexistente. Restaurar é a única ação
+   * que continua alcançando um workspace excluído.
+   *
+   * Workspace inexistente continua a cargo de `AccessService.assertCan` (404 `NOT_MEMBER`),
+   * que roda na sequência; aqui só a exclusão lógica precisa de tratamento próprio.
+   */
+  static async assertWorkspaceNotDeleted(workspaceId: string): Promise<void> {
+    const workspace = await prisma.workspace.findUnique({
+      where: { id: workspaceId },
+      select: { deletedAt: true },
+    });
+
+    if (workspace?.deletedAt) {
+      throw new NotFoundError('Workspace não encontrado.');
+    }
+  }
+
+  /**
    * Lista apenas os workspaces dos quais o usuário é membro ativo (S6 / Leitura pura).
-   * Sem auto-bootstrap de workspaces em leituras.
+   * Workspace com exclusão lógica não aparece na lista (nem no seletor da interface).
    */
   static async listUserWorkspaces(actor: Actor) {
     if (actor.type !== 'user') return [];
 
     const memberships = await prisma.workspaceMember.findMany({
-      where: { userId: actor.id },
+      where: { userId: actor.id, workspace: { deletedAt: null } },
       include: {
         workspace: {
           include: {
@@ -47,6 +68,10 @@ export class WorkspaceService {
     });
 
     if (memberships.length === 0) {
+      // O usuário só tem workspaces excluídos: nada a listar e nada a auto-criar.
+      const anyMembership = await prisma.workspaceMember.count({ where: { userId: actor.id } });
+      if (anyMembership > 0) return [];
+
       try {
         const defaultWs = await this.createWorkspace(
           { name: 'Principal', description: 'Workspace principal' },
@@ -130,6 +155,7 @@ export class WorkspaceService {
     const workspace = await prisma.workspace.findFirst({
       where: {
         OR: [{ id: idOrSlug }, { slug: idOrSlug }],
+        deletedAt: null,
       },
       include: {
         members: true,
@@ -152,10 +178,9 @@ export class WorkspaceService {
     data: { name?: string; description?: string; color?: string; avatarUrl?: string; timezone?: string },
     actor: Actor
   ) {
-    const workspace = await prisma.workspace.findUnique({ where: { id } });
-    if (!workspace) throw new NotFoundError('Workspace não encontrado.');
+    await this.assertWorkspaceNotDeleted(id);
 
-    await AccessService.assertCan(actor, 'manage_workspace', { workspaceId: workspace.id });
+    await AccessService.assertCan(actor, 'manage_workspace', { workspaceId: id });
 
     if (data.timezone !== undefined) {
       if (!isValidIanaTimezone(data.timezone)) {
@@ -186,10 +211,9 @@ export class WorkspaceService {
   }
 
   static async archiveWorkspace(id: string, actor: Actor) {
-    const workspace = await prisma.workspace.findUnique({ where: { id } });
-    if (!workspace) throw new NotFoundError('Workspace não encontrado.');
+    await this.assertWorkspaceNotDeleted(id);
 
-    await AccessService.assertCan(actor, 'archive_workspace', { workspaceId: workspace.id });
+    await AccessService.assertCan(actor, 'archive_workspace', { workspaceId: id });
     await ShareService.revokeSharesForScope({ workspaceId: id });
 
     const updated = await prisma.workspace.update({
@@ -270,6 +294,7 @@ export class WorkspaceService {
     actor: Actor,
     paginationQuery: { cursor?: string; limit?: string | number } = {}
   ) {
+    await this.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'read_workspace', { workspaceId });
 
     const { cursor, limit } = parsePaginationParams(paginationQuery);
@@ -290,6 +315,7 @@ export class WorkspaceService {
     data: { userId: string; email: string; name: string; role?: WorkspaceRole; avatarUrl?: string },
     actor: Actor
   ) {
+    await this.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'manage_members', { workspaceId });
 
     return withWorkspaceLock(workspaceId, async (tx) => {
@@ -339,6 +365,7 @@ export class WorkspaceService {
     newRole: WorkspaceRole,
     actor: Actor
   ) {
+    await this.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'manage_members', { workspaceId });
 
     return withWorkspaceLock(workspaceId, async (tx) => {
@@ -392,6 +419,7 @@ export class WorkspaceService {
   }
 
   static async removeMember(workspaceId: string, memberId: string, actor: Actor) {
+    await this.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'manage_members', { workspaceId });
 
     return withWorkspaceLock(workspaceId, async (tx) => {
