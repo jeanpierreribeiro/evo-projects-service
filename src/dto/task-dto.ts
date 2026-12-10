@@ -23,6 +23,12 @@ export interface TaskInternalDTO {
   position: number;
   startDate: string | null;
   dueDate: string | null;
+  /**
+   * Prazo vencido segundo a data civil de "hoje" do workspace.
+   * Opcional: só é devolvido quando a origem calcula o atraso (ex.: Minhas Tarefas)
+   * e vale `true` apenas quando há prazo vencido.
+   */
+  overdue?: boolean;
   estimatedMinutes: number | null;
   estimatedHours: number | null;
   tags: string[];
@@ -250,6 +256,7 @@ export function toTaskInternalDTO(task: any): TaskInternalDTO | null {
     position: task.position,
     startDate: formatCivilDate(task.startDate),
     dueDate: formatCivilDate(task.dueDate),
+    overdue: task.overdue === undefined || task.overdue === null ? undefined : Boolean(task.overdue),
     estimatedMinutes: task.estimatedMinutes ?? (task.estimatedHours != null ? Math.round(task.estimatedHours * 60) : null),
     estimatedHours: task.estimatedMinutes != null ? Number((task.estimatedMinutes / 60).toFixed(2)) : (task.estimatedHours ?? null),
     tags: Array.isArray(task.tags) ? task.tags : [],

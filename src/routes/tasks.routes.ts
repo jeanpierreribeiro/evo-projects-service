@@ -111,6 +111,15 @@ const updateCommentSchema = z
   })
   .strict();
 
+const myTasksQuerySchema = z.object({
+  assigneeId: z.string().trim().min(1, 'assigneeId não pode ser vazio').max(200).optional(),
+  includeDone: z.enum(['true', 'false', '1', '0'], {
+    errorMap: () => ({ message: 'includeDone deve ser booleano (true ou false).' }),
+  }).optional(),
+  cursor: z.string().optional(),
+  limit: z.string().optional(),
+});
+
 export async function tasksRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', authMiddleware);
 
@@ -166,10 +175,21 @@ export async function tasksRoutes(fastify: FastifyInstance) {
     },
     async (request) => {
       const { workspaceId } = request.params as { workspaceId: string };
-      const query = request.query as any;
       const actor = request.actor!;
 
-      return TaskService.listMyTasks(workspaceId, actor, query);
+      const parsed = myTasksQuerySchema.safeParse(request.query || {});
+      if (!parsed.success) {
+        throw new ValidationError(parsed.error.issues[0]?.message || 'Parâmetros de consulta inválidos.');
+      }
+
+      const { assigneeId, includeDone, cursor, limit } = parsed.data;
+
+      return TaskService.listMyTasks(workspaceId, actor, {
+        assigneeId,
+        includeDone: includeDone === 'true' || includeDone === '1',
+        cursor,
+        limit,
+      });
     }
   );
 
