@@ -73,6 +73,38 @@ export class NotificationService {
     }
   }
 
+  /**
+   * Notifica o novo responsável por uma tarefa (PJ16).
+   * - Nunca notifica o autor da ação (delegado a `create` via `actorId`), nem quando a
+   *   atribuição é para a própria pessoa que agiu.
+   * - `dedupKey` no formato `task-assigned:<taskId>:<version>`: a mesma atribuição não
+   *   duplica e uma nova versão (outra troca de responsável) gera notificação nova.
+   */
+  static async notifyTaskAssignment(data: {
+    workspaceId: string;
+    taskId: string;
+    taskTitle: string;
+    assigneeId?: string | null;
+    actorId: string;
+    actorName?: string | null;
+    version: number;
+  }) {
+    if (!data.assigneeId || data.assigneeId === data.actorId) {
+      return null;
+    }
+
+    return this.create({
+      workspaceId: data.workspaceId,
+      userId: data.assigneeId,
+      taskId: data.taskId,
+      actorId: data.actorId,
+      type: 'assignment',
+      title: 'Você é o responsável por uma tarefa',
+      content: `${data.actorName || 'Alguém'} atribuiu a tarefa "${data.taskTitle}" a você.`,
+      dedupKey: `task-assigned:${data.taskId}:${data.version}`,
+    });
+  }
+
   static async notifyWorkspaceAdmins(data: {
     workspaceId: string;
     taskId?: string;
