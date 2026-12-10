@@ -4,6 +4,7 @@ import { ActivityService } from './activity.service.js';
 import { NotificationService } from './notification.service.js';
 import { AccessService } from './access.service.js';
 import { ShareService } from './share.service.js';
+import { WorkspaceService } from './workspace.service.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, VersionConflictError, ConflictError } from '../errors/app-error.js';
 import {
@@ -127,6 +128,8 @@ export class TaskService {
       includeDone?: boolean | string;
     }
   ) {
+    // Workspace excluído logicamente não tem "minhas tarefas": a rota responde 404.
+    await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'read_task', { workspaceId });
     const { cursor, limit } = parsePaginationParams(options);
 

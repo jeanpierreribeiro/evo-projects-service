@@ -2,6 +2,7 @@ import prisma from '../db/prisma.js';
 import { ActivityService } from './activity.service.js';
 import { AccessService } from './access.service.js';
 import { ShareService } from './share.service.js';
+import { WorkspaceService } from './workspace.service.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, ConflictError } from '../errors/app-error.js';
 import { parsePaginationParams, buildCursorResponse } from '../utils/pagination.js';
@@ -24,6 +25,8 @@ export class ProjectService {
     includeArchived = false,
     paginationQuery: { cursor?: string; limit?: string | number } = {}
   ) {
+    // Workspace excluído logicamente não tem projetos: a rota responde 404.
+    await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'read_project', { workspaceId });
     const { cursor, limit } = parsePaginationParams(paginationQuery);
 
@@ -100,6 +103,8 @@ export class ProjectService {
     },
     actor: Actor
   ) {
+    // Workspace excluído logicamente não recebe projeto: a rota responde 404.
+    await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'create_project', { workspaceId });
 
     let slug = slugify(data.name);
