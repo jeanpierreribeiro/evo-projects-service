@@ -16,7 +16,7 @@ import {
   TaskCustomerAgentDTO,
 } from '../dto/task-dto.js';
 import { parsePaginationParams, buildCursorResponse, PaginationResult } from '../utils/pagination.js';
-import { parseCivilDate, formatCivilDate } from '../utils/dates.js';
+import { parseCivilDate, formatCivilDate, isOverdueCivil } from '../utils/dates.js';
 import { withProjectLock, withColumnsLock, withTransaction } from '../db/tx.js';
 import { wouldCreateBlockCycle } from '../utils/cycles.js';
 import { fireTaskColumnChange, fireTaskEvent } from '../ritmo/task-events.js';
@@ -120,16 +120,55 @@ export class TaskService {
   static async listMyTasks(
     workspaceId: string,
     actor: Actor,
-    options?: { cursor?: string; limit?: number | string }
+    options?: {
+      cursor?: string;
+      limit?: number | string;
+      assigneeId?: string;
+      includeDone?: boolean | string;
+    }
   ) {
     await AccessService.assertCan(actor, 'read_task', { workspaceId });
     const { cursor, limit } = parsePaginationParams(options);
 
+    // Visão por pessoa: a política continua sendo `read_task` no workspace, então
+    // quem já lê as tarefas do workspace pode consultar a carga de outro membro.
+    // O padrão permanece o próprio ator.
+    const requestedAssigneeId =
+      typeof options?.assigneeId === 'string' && options.assigneeId.trim()
+        ? options.assigneeId.trim()
+        : undefined;
+    const assigneeId = requestedAssigneeId || actor.id;
+
+    if (assigneeId !== actor.id) {
+      const member = await prisma.workspaceMember.findUnique({
+        where: { workspaceId_userId: { workspaceId, userId: assigneeId } },
+        select: { userId: true },
+      });
+      if (!member) {
+        throw new ValidationError('O responsável informado deve ser um membro do workspace.');
+      }
+    }
+
+    // Concluídas (colunas de conclusão) ficam de fora por padrão.
+    const includeDone =
+      options?.includeDone === true || options?.includeDone === 'true' || options?.includeDone === '1';
+
+    // O "hoje" do atraso é o do workspace, nunca o do servidor.
+    const workspace = await prisma.workspace.findUnique({
+      where: { id: workspaceId },
+      select: { timezone: true },
+    });
+    const timezone = workspace?.timezone || 'America/Sao_Paulo';
+
     const tasks = await prisma.task.findMany({
       where: {
         workspaceId,
-        assigneeId: actor.id,
+        assigneeId,
         isArchived: false,
+        deletedAt: null,
+        // Projeto arquivado ou excluído logicamente não entra na visão de trabalho.
+        project: { isArchived: false, deletedAt: null },
+        ...(includeDone ? {} : { column: { isDoneColumn: false } }),
       },
       take: limit + 1,
       cursor: cursor ? { id: cursor } : undefined,
@@ -152,7 +191,12 @@ export class TaskService {
       },
     });
 
-    return buildCursorResponse(toTaskInternalListDTO(tasks), limit);
+    const tasksWithOverdue = tasks.map((task) => ({
+      ...task,
+      overdue: isOverdueCivil(formatCivilDate(task.dueDate), timezone),
+    }));
+
+    return buildCursorResponse(toTaskInternalListDTO(tasksWithOverdue), limit);
   }
 
   static async createTask(
