@@ -397,6 +397,19 @@ export class TaskService {
     // Rítmo: tarefa criada já com contato do CRM vinculado (D8b)
     fireTaskEvent('TASK_CREATED', task.id);
 
+    // PJ16: o novo responsável é avisado da atribuição (o autor da ação nunca é notificado)
+    if (task.assigneeId) {
+      await NotificationService.notifyTaskAssignment({
+        workspaceId: task.workspaceId,
+        taskId: task.id,
+        taskTitle: task.title,
+        assigneeId: task.assigneeId,
+        actorId: actor.id,
+        actorName: (actor as any).name,
+        version: task.version,
+      });
+    }
+
     return toTaskInternalDTO(task);
   }
 
@@ -630,6 +643,24 @@ export class TaskService {
       // Rítmo: atualização que troca de coluna pode concluir ou reabrir a tarefa (D8b)
       if (data.columnId !== undefined && data.columnId !== existing.columnId) {
         fireTaskColumnChange(existing.id, existing.columnId);
+      }
+
+      // PJ16: troca de responsável avisa o novo responsável (nunca o autor da ação).
+      // O `dedupKey` usa a versão nova, então cada troca gera um aviso próprio.
+      if (
+        data.assigneeId !== undefined &&
+        updated.assigneeId &&
+        updated.assigneeId !== existing.assigneeId
+      ) {
+        await NotificationService.notifyTaskAssignment({
+          workspaceId: existing.workspaceId,
+          taskId: updated.id,
+          taskTitle: updated.title,
+          assigneeId: updated.assigneeId,
+          actorId: actor.id,
+          actorName: (actor as any).name,
+          version: updated.version,
+        });
       }
 
       return toTaskInternalDTO(updated);

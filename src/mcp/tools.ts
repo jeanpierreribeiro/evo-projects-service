@@ -374,7 +374,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       if (!args.taskId) throw new ValidationError('taskId é obrigatório.');
 
       if (args.dryRun) {
-        await AccessService.getAuthorizedTask(args.taskId, actor, 'write_task');
+        await AccessService.getAuthorizedTask(args.taskId, actor, 'edit_task');
         return { dryRun: true, valid: true };
       }
 
