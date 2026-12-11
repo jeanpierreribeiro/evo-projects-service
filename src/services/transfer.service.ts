@@ -303,11 +303,22 @@ export class TransferService {
       }
 
       // Atualiza a tarefa com o novo projeto, coluna e taskNumber
+      const [sourceColumn, targetColumn] = await Promise.all([
+        tx.column.findUniqueOrThrow({ where: { id: task.columnId }, select: { isDoneColumn: true } }),
+        tx.column.findUniqueOrThrow({ where: { id: targetColumnId }, select: { isDoneColumn: true } }),
+      ]);
+      const completedAtChange =
+        !sourceColumn.isDoneColumn && targetColumn.isDoneColumn
+          ? { completedAt: new Date() }
+          : sourceColumn.isDoneColumn && !targetColumn.isDoneColumn
+            ? { completedAt: null }
+            : {};
       const updated = await tx.task.update({
         where: { id: task.id },
         data: {
           projectId: targetProjectId,
           columnId: targetColumnId,
+          ...completedAtChange,
           taskNumber: newTaskNumber,
           version: { increment: 1 },
         },

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { buildApp } from '../src/app.js';
 import prisma from '../src/db/prisma.js';
 import { TaskService } from '../src/services/task.service.js';
-import { NotFoundError, ValidationError } from '../src/errors/app-error.js';
+import { ForbiddenError, NotFoundError, ValidationError } from '../src/errors/app-error.js';
 import { UserActor } from '../src/types/auth.js';
 import { getWorkspaceTodayCivilDate, parseCivilDate } from '../src/utils/dates.js';
 import { createTestJwt } from './helpers/auth.js';
@@ -302,7 +302,7 @@ describe('PJ11 - Minhas Tarefas confiável e visão por pessoa', () => {
   });
 
   describe('Visão por pessoa', () => {
-    it('devolve as tarefas de outro membro quando assigneeId é informado', async () => {
+    it('ADMIN consulta tarefas de outra pessoa quando assigneeId é informado', async () => {
       const doAtor = await createTask({ fixture: saoPaulo, title: 'Tarefa do ator' });
       const doOutro = await createTask({
         fixture: saoPaulo,
@@ -324,7 +324,7 @@ describe('PJ11 - Minhas Tarefas confiável e visão por pessoa', () => {
       expect(doOutroResultado.data.every((t) => t.assigneeId === saoPaulo.otherAssigneeId)).toBe(true);
     });
 
-    it('aplica a mesma regra de conclusão e visibilidade na visão do outro membro', async () => {
+    it('aplica a mesma regra de conclusão e visibilidade na visão de outra pessoa para ADMIN', async () => {
       const pendenteDoOutro = await createTask({
         fixture: saoPaulo,
         title: 'Pendente do outro',
@@ -351,17 +351,19 @@ describe('PJ11 - Minhas Tarefas confiável e visão por pessoa', () => {
       expect(comConcluidas.data.map((t) => t.id)).toContain(concluidaDoOutro.id);
     });
 
-    it('mantém a leitura por VIEWER (mesma política read_task do workspace)', async () => {
-      const doOutro = await createTask({
-        fixture: saoPaulo,
-        title: 'Tarefa lida por viewer',
+    it('nega MEMBER e VIEWER ao consultar outra pessoa, mas permite consultar a si mesmos', async () => {
+      await expect(TaskService.listMyTasks(saoPaulo.workspaceId, saoPaulo.viewer, {
         assigneeId: saoPaulo.otherAssigneeId,
-      });
-
-      const resultado = await TaskService.listMyTasks(saoPaulo.workspaceId, saoPaulo.viewer, {
-        assigneeId: saoPaulo.otherAssigneeId,
-      });
-      expect(resultado.data.map((t) => t.id)).toContain(doOutro.id);
+      })).rejects.toThrow(ForbiddenError);
+      const member: UserActor = {
+        type: 'user', id: saoPaulo.otherAssigneeId,
+        email: `pj11-${RUN}-saopaulo-outro@teste.local`, name: 'Outro',
+      };
+      await expect(TaskService.listMyTasks(saoPaulo.workspaceId, member, {
+        assigneeId: saoPaulo.viewer.id,
+      })).rejects.toThrow(ForbiddenError);
+      await expect(TaskService.listMyTasks(saoPaulo.workspaceId, member)).resolves.toBeDefined();
+      await expect(TaskService.listMyTasks(saoPaulo.workspaceId, saoPaulo.viewer)).resolves.toBeDefined();
     });
 
     it('rejeita assigneeId que não é membro do workspace', async () => {

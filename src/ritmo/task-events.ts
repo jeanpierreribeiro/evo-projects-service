@@ -52,6 +52,7 @@ function toEventSource(task: LoadedTask): TaskEventSource {
     assigneeId: task.assigneeId,
     dueDate: task.dueDate,
     updatedAt: task.updatedAt,
+    completedAt: task.completedAt,
     column: {
       id: task.column.id,
       name: task.column.name,

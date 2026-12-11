@@ -138,14 +138,19 @@ export class ApprovalService {
 
     const doneColumn = task.project.columns[0];
 
-    const updated = await prisma.task.update({
-      where: { id: task.id },
-      data: {
-        approvalStatus: ApprovalStatus.APPROVED,
-        approvedAt: new Date(),
-        approvedIp: clientIp,
-        ...(doneColumn ? { columnId: doneColumn.id } : {}),
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      const doneAt = new Date();
+      const movedIntoDone = Boolean(doneColumn && !task.project.columns.some((column) => column.id === task.columnId));
+      return tx.task.update({
+        where: { id: task.id },
+        data: {
+          approvalStatus: ApprovalStatus.APPROVED,
+          approvedAt: doneAt,
+          approvedIp: clientIp,
+          ...(doneColumn ? { columnId: doneColumn.id } : {}),
+          ...(doneColumn && movedIntoDone ? { completedAt: doneAt } : {}),
+        },
+      });
     });
 
     await ActivityService.log({

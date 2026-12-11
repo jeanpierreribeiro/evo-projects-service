@@ -54,6 +54,11 @@ function fakeTx() {
   return {
     $executeRawUnsafe: vi.fn(),
     project: { update: vi.fn(async () => ({ key: 'DEST', taskCounter: 5 })) },
+    column: { findUniqueOrThrow: vi.fn(async ({ where }: { where: { id: string } }) => {
+      if (where.id === 'coluna-origem') return { isDoneColumn: false };
+      if (where.id === 'coluna-destino') return { isDoneColumn: true };
+      throw new Error(`Coluna inesperada: ${where.id}`);
+    }) },
     taskShare: { updateMany: vi.fn(async () => ({ count: 0 })) },
     taskRelation: { findMany: vi.fn(async () => []), deleteMany: vi.fn() },
     customFieldValue: { findMany: vi.fn(async () => []), update: vi.fn(), delete: vi.fn() },
@@ -105,7 +110,7 @@ describe('D8b - transferência de projeto dispara a troca de coluna no Rítmo', 
       key: 'DEST',
       isArchived: false,
       deletedAt: null,
-      columns: [{ id: 'coluna-destino', name: 'Concluído', position: 0 }],
+      columns: [{ id: 'coluna-destino', name: 'Concluído', position: 0, isDoneColumn: true }],
       customFields: [],
     });
     mocks.projectFindUniqueOrThrow.mockResolvedValue({ id: 'projeto-origem', name: 'Origem', key: 'ORIG' });

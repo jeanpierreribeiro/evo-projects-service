@@ -27,6 +27,7 @@ export interface TaskEventSource {
   assigneeId?: string | null;
   dueDate?: Date | string | null;
   updatedAt?: Date | string | null;
+  completedAt?: Date | string | null;
   column: TaskEventColumn;
 }
 
@@ -88,7 +89,7 @@ export function buildTaskEventProperties(
   if (conversationId) properties.crmConversationId = conversationId;
 
   if (event === 'TASK_COMPLETED') {
-    properties.completedAt = toIso(task.updatedAt) || new Date().toISOString();
+    properties.completedAt = toIso(task.completedAt) || toIso(task.updatedAt) || new Date().toISOString();
   }
 
   return properties;

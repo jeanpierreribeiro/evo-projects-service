@@ -23,6 +23,7 @@ function task(overrides: Partial<TaskEventSource> = {}): TaskEventSource {
     assigneeId: 'usuario-9',
     dueDate: new Date('2026-03-10T00:00:00.000Z'),
     updatedAt: new Date('2026-03-01T15:30:00.000Z'),
+    completedAt: null,
     column: { id: 'coluna-em-andamento', name: 'Em Andamento', isDoneColumn: false },
     ...overrides,
   };
@@ -71,6 +72,13 @@ describe('D8b - montagem dos eventos de tarefa', () => {
     expect(properties.completedAt).toBe('2026-03-01T15:30:00.000Z');
     expect(properties.columnId).toBe('coluna-concluido');
     expect(properties.columnName).toBe('Concluído');
+  });
+
+  it('usa o completedAt persistido e mantém updatedAt como fallback', () => {
+    const completedAt = '2026-03-02T09:15:00.000Z';
+    expect(buildTaskEventProperties('TASK_COMPLETED', task({ completedAt }), link).completedAt).toBe(completedAt);
+    expect(buildTaskEventProperties('TASK_COMPLETED', task({ completedAt: null }), link).completedAt)
+      .toBe('2026-03-01T15:30:00.000Z');
   });
 
   it('não leva descrição, comentários nem campos personalizados', () => {

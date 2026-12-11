@@ -136,9 +136,16 @@ export async function columnsRoutes(fastify: FastifyInstance) {
       throw new ValidationError('A coluna configurada como Backlog não pode ser definida como coluna de conclusão.');
     }
 
-    const column = await prisma.column.update({
-      where: { id: existing.id },
-      data: parsed.data,
+    const column = await prisma.$transaction(async (tx) => {
+      const changedDoneNature = parsed.data.isDoneColumn !== undefined && parsed.data.isDoneColumn !== existing.isDoneColumn;
+      const updatedColumn = await tx.column.update({ where: { id: existing.id }, data: parsed.data });
+      if (changedDoneNature) {
+        await tx.task.updateMany({
+          where: { columnId: existing.id },
+          data: { completedAt: parsed.data.isDoneColumn ? new Date() : null },
+        });
+      }
+      return updatedColumn;
     });
     return { data: column };
   };
@@ -295,9 +302,14 @@ export async function columnsRoutes(fastify: FastifyInstance) {
 
       await withProjectLock(project.id, async (tx) => {
         if (taskCount > 0 && destinationColumnId) {
+          const destination = project.columns.find((column) => column.id === destinationColumnId)!;
           await tx.task.updateMany({
             where: { columnId: existing.id },
-            data: { columnId: destinationColumnId },
+            data: {
+              columnId: destinationColumnId,
+              ...(existing.isDoneColumn && !destination.isDoneColumn ? { completedAt: null } : {}),
+              ...(!existing.isDoneColumn && destination.isDoneColumn ? { completedAt: new Date() } : {}),
+            },
           });
         }
         await tx.column.delete({
