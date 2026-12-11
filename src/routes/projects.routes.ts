@@ -4,6 +4,7 @@ import { ProjectService } from '../services/project.service.js';
 import { authMiddleware } from '../middlewares/auth.middleware.js';
 import { ValidationError } from '../errors/app-error.js';
 import { IdempotencyService } from '../services/idempotency.service.js';
+import { ProjectPreferenceService } from '../services/project-preference.service.js';
 
 const createProjectSchema = z
   .object({
@@ -22,6 +23,10 @@ const updateProjectSchema = createProjectSchema
     isArchived: z.boolean().optional(),
   })
   .strict();
+
+const projectPreferencesSchema = z.object({
+  collapsedColumnIds: z.array(z.string()).max(100),
+}).strict();
 
 export async function projectsRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', authMiddleware);
@@ -113,6 +118,47 @@ export async function projectsRoutes(fastify: FastifyInstance) {
       const actor = request.actor!;
       const project = await ProjectService.getProject(id, actor);
       return { data: project };
+    }
+  );
+
+  // Preferências pessoais de colunas recolhidas no projeto
+  fastify.get(
+    '/projects/:projectId/preferences/me',
+    {
+      config: {
+        policy: {
+          action: 'read_project',
+          resource: 'project',
+          minRole: 'VIEWER',
+        },
+      },
+    },
+    async (request) => {
+      const { projectId } = request.params as { projectId: string };
+      return { data: await ProjectPreferenceService.get(projectId, request.actor!) };
+    }
+  );
+
+  fastify.put(
+    '/projects/:projectId/preferences/me',
+    {
+      config: {
+        policy: {
+          action: 'read_project',
+          resource: 'project',
+          minRole: 'VIEWER',
+        },
+      },
+    },
+    async (request) => {
+      const { projectId } = request.params as { projectId: string };
+      const parsed = projectPreferencesSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw new ValidationError(parsed.error.issues[0]?.message || 'Dados inválidos');
+      }
+      return {
+        data: await ProjectPreferenceService.upsert(projectId, parsed.data.collapsedColumnIds, request.actor!),
+      };
     }
   );
 
