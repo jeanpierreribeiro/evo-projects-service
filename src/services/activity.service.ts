@@ -128,4 +128,32 @@ export class ActivityService {
 
     return buildCursorResponse(activities, limit);
   }
+
+  static async listPaginatedByTask(
+    taskId: string,
+    paginationQuery: { cursor?: string; limit?: string | number } = {}
+  ) {
+    const { cursor, limit } = parsePaginationParams(paginationQuery);
+
+    const activities = await prisma.activity.findMany({
+      where: { taskId },
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+      take: limit + 1,
+      cursor: cursor ? { id: cursor } : undefined,
+      skip: cursor ? 1 : 0,
+      select: {
+        id: true,
+        workspaceId: true,
+        projectId: true,
+        taskId: true,
+        userId: true,
+        userName: true,
+        action: true,
+        details: true,
+        createdAt: true,
+      },
+    });
+
+    return buildCursorResponse(activities, limit);
+  }
 }

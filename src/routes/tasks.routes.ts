@@ -8,6 +8,7 @@ import { GoneError, ValidationError } from '../errors/app-error.js';
 import { LIMITS } from '../config/limits.js';
 import { IdempotencyService } from '../services/idempotency.service.js';
 import { AccessService } from '../services/access.service.js';
+import { ActivityService } from '../services/activity.service.js';
 
 const createTaskSchema = z
   .object({
@@ -254,6 +255,25 @@ export async function tasksRoutes(fastify: FastifyInstance) {
       const actor = request.actor!;
       const task = await TaskService.getTask(id, actor);
       return { data: task };
+    }
+  );
+
+  // GET /tasks/:taskId/activities - Histórico de atividades da tarefa
+  fastify.get(
+    '/tasks/:taskId/activities',
+    {
+      config: {
+        policy: {
+          action: 'read_task',
+          resource: 'task',
+          minRole: 'VIEWER',
+        },
+      },
+    },
+    async (request) => {
+      const { taskId } = request.params as { taskId: string };
+      await AccessService.getAuthorizedTask(taskId, request.actor!, 'read_task');
+      return ActivityService.listPaginatedByTask(taskId, request.query as { cursor?: string; limit?: string });
     }
   );
 
