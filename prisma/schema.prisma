@@ -109,6 +109,7 @@ model Project {
   customFields    CustomField[]
   conversationContexts ConversationProjectContext[]
   activities      Activity[]
+  userPreferences ProjectUserPreference[]
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
@@ -117,6 +118,19 @@ model Project {
   @@unique([id, workspaceId])
   @@index([workspaceId])
   @@map("projects")
+}
+
+model ProjectUserPreference {
+  id                  String   @id @default(cuid())
+  projectId           String
+  project             Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId              String
+  collapsedColumnIds  String[] @default([])
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@unique([projectId, userId])
+  @@map("project_user_preferences")
 }
 
 model Column {
