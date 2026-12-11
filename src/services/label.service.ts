@@ -2,6 +2,8 @@ import prisma from '../db/prisma.js';
 import { Actor } from '../types/auth.js';
 import { AccessService } from './access.service.js';
 import { ValidationError, ConflictError } from '../errors/app-error.js';
+import { ActivityService } from './activity.service.js';
+import { ShareService } from './share.service.js';
 
 const HEX_COLOR_REGEX = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
@@ -123,15 +125,48 @@ export class LabelService {
       updateData.color = data.color;
     }
 
-    const updated = await prisma.label.update({
-      where: { id: existing.id },
-      data: updateData,
-      include: {
-        _count: {
-          select: { taskLabels: true },
-        },
-      },
+    const renamed = updateData.name !== undefined && updateData.name !== existing.name;
+    const affectedTaskIds: string[] = [];
+    const updated = await prisma.$transaction(async (tx) => {
+      if (renamed) {
+        const links = await tx.taskLabel.findMany({
+          where: { labelId: existing.id },
+          include: { task: true },
+        });
+        for (const { task } of links) {
+          const hasOldName = task.tags.some((tag) => tag.trim().toLowerCase() === existing.normalizedName);
+          if (!hasOldName) continue;
+          const remainingTags = task.tags.filter((tag) => tag.trim().toLowerCase() !== existing.normalizedName);
+          const hasNewName = remainingTags.some((tag) => tag.trim().toLowerCase() === updateData.normalizedName);
+          const tags = hasNewName ? remainingTags : [...remainingTags, updateData.name];
+          const changedTask = await tx.task.update({
+            where: { id: task.id },
+            data: { tags, version: { increment: 1 } },
+          });
+          affectedTaskIds.push(task.id);
+          await ActivityService.log({
+            workspaceId: task.workspaceId,
+            projectId: task.projectId,
+            taskId: task.id,
+            actor,
+            action: 'updated_task',
+            details: {
+              title: changedTask.title,
+              version: changedTask.version,
+              changes: [{ field: 'tags', added: [updateData.name], removed: [existing.name] }],
+            },
+          }, tx);
+        }
+      }
+
+      return tx.label.update({
+        where: { id: existing.id },
+        data: updateData,
+        include: { _count: { select: { taskLabels: true } } },
+      });
     });
+
+    await Promise.all(affectedTaskIds.map((taskId) => ShareService.touchPublicContent(taskId)));
 
     return {
       id: updated.id,
@@ -147,10 +182,37 @@ export class LabelService {
 
   static async deleteLabel(id: string, actor: Actor) {
     const existing = await AccessService.getAuthorizedLabel(id, actor, 'manage_labels');
-
-    await prisma.label.delete({
-      where: { id: existing.id },
+    const affectedTaskIds: string[] = [];
+    await prisma.$transaction(async (tx) => {
+      const links = await tx.taskLabel.findMany({
+        where: { labelId: existing.id },
+        include: { task: true },
+      });
+      for (const { task } of links) {
+        const tags = task.tags.filter((tag) => tag.trim().toLowerCase() !== existing.normalizedName);
+        if (tags.length === task.tags.length) continue;
+        const changedTask = await tx.task.update({
+          where: { id: task.id },
+          data: { tags, version: { increment: 1 } },
+        });
+        affectedTaskIds.push(task.id);
+        await ActivityService.log({
+          workspaceId: task.workspaceId,
+          projectId: task.projectId,
+          taskId: task.id,
+          actor,
+          action: 'updated_task',
+          details: {
+            title: changedTask.title,
+            version: changedTask.version,
+            changes: [{ field: 'tags', added: [], removed: [existing.name] }],
+          },
+        }, tx);
+      }
+      await tx.label.delete({ where: { id: existing.id } });
     });
+
+    await Promise.all(affectedTaskIds.map((taskId) => ShareService.touchPublicContent(taskId)));
 
     return { message: 'Etiqueta excluída com sucesso.' };
   }
