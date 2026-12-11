@@ -636,8 +636,26 @@ export class TaskService {
           },
         });
 
+        const changes: Array<Record<string, unknown>> = [];
+        if (existing.title !== fullTask.title) changes.push({ field: 'title', from: existing.title, to: fullTask.title });
+        if (existing.description !== fullTask.description) changes.push({ field: 'description' });
+        if (existing.priority !== fullTask.priority) changes.push({ field: 'priority', from: existing.priority, to: fullTask.priority });
+        if (existing.assigneeId !== fullTask.assigneeId) {
+          changes.push({ field: 'assignee', from: existing.assigneeId, to: fullTask.assigneeId,
+            ...(existing.assigneeName ? { fromName: existing.assigneeName } : {}),
+            ...(fullTask.assigneeName ? { toName: fullTask.assigneeName } : {}) });
+        }
+        if (existing.startDate?.getTime() !== fullTask.startDate?.getTime()) changes.push({ field: 'startDate', from: formatCivilDate(existing.startDate), to: formatCivilDate(fullTask.startDate) });
+        if (existing.dueDate?.getTime() !== fullTask.dueDate?.getTime()) changes.push({ field: 'dueDate', from: formatCivilDate(existing.dueDate), to: formatCivilDate(fullTask.dueDate) });
+        if (existing.estimatedMinutes !== fullTask.estimatedMinutes) changes.push({ field: 'estimate', from: existing.estimatedMinutes, to: fullTask.estimatedMinutes });
+        const oldTags = [...new Set(existing.tags)].sort();
+        const newTags = [...new Set(fullTask.tags)].sort();
+        const added = newTags.filter((tag) => !oldTags.includes(tag));
+        const removed = oldTags.filter((tag) => !newTags.includes(tag));
+        if (added.length || removed.length) changes.push({ field: 'tags', added, removed });
+
         // Auditoria transacional (E3.5-c)
-        await ActivityService.log(
+        if (changes.length) await ActivityService.log(
           {
             workspaceId: existing.workspaceId,
             projectId: existing.projectId,
@@ -645,7 +663,7 @@ export class TaskService {
             userId: actor.id,
             userName: (actor as any).name || 'Usuário',
             action: 'updated_task',
-            details: { title: fullTask.title, version: fullTask.version },
+            details: { title: fullTask.title, version: fullTask.version, changes },
           },
           tx
         );
@@ -984,15 +1002,17 @@ export class TaskService {
     });
     const position = last ? last.position + 1 : 0;
 
-    const subtask = await prisma.subtask.create({
-      data: {
+    const subtask = await prisma.$transaction(async (tx) => {
+      const created = await tx.subtask.create({ data: {
         taskId: task.id,
         title,
         position,
-      },
+      } });
+      await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor,
+        action: 'subtask.created', details: { subtaskId: created.id, title: created.title } }, tx);
+      return created;
     });
-
-    await TaskService.incrementTaskVersion(task.id);
     await ShareService.touchPublicContent(task.id);
 
     return subtask;
@@ -1001,18 +1021,27 @@ export class TaskService {
   static async updateSubtask(id: string, data: { title?: string; completed?: boolean; position?: number }, actor: Actor) {
     const subtask = await prisma.subtask.findUnique({
       where: { id },
-      include: { task: { select: { id: true, workspaceId: true } } },
+      include: { task: { select: { id: true, workspaceId: true, projectId: true } } },
     });
     if (!subtask) throw new NotFoundError('Subtarefa não encontrada.');
 
     await AccessService.assertCan(actor, 'edit_subtask', { workspaceId: subtask.task.workspaceId });
 
-    const updated = await prisma.subtask.update({
-      where: { id },
-      data,
+    const updated = await prisma.$transaction(async (tx) => {
+      const changed = await tx.subtask.update({ where: { id }, data });
+      await tx.task.update({ where: { id: subtask.task.id }, data: { version: { increment: 1 } } });
+      if (data.title !== undefined && data.title !== subtask.title) {
+        await ActivityService.log({ workspaceId: subtask.task.workspaceId, projectId: subtask.task.projectId,
+          taskId: subtask.task.id, actor, action: 'subtask.updated',
+          details: { subtaskId: id, title: changed.title, previousTitle: subtask.title } }, tx);
+      }
+      if (data.completed !== undefined && data.completed !== subtask.completed) {
+        await ActivityService.log({ workspaceId: subtask.task.workspaceId, projectId: subtask.task.projectId,
+          taskId: subtask.task.id, actor, action: data.completed ? 'subtask.completed' : 'subtask.reopened',
+          details: { subtaskId: id, title: changed.title } }, tx);
+      }
+      return changed;
     });
-
-    await TaskService.incrementTaskVersion(subtask.task.id);
     await ShareService.touchPublicContent(subtask.task.id);
 
     return updated;
@@ -1021,17 +1050,19 @@ export class TaskService {
   static async deleteSubtask(id: string, actor: Actor) {
     const subtask = await prisma.subtask.findUnique({
       where: { id },
-      include: { task: { select: { id: true, workspaceId: true } } },
+      include: { task: { select: { id: true, workspaceId: true, projectId: true } } },
     });
     if (!subtask) throw new NotFoundError('Subtarefa não encontrada.');
 
     await AccessService.assertCan(actor, 'delete_subtask', { workspaceId: subtask.task.workspaceId });
 
-    const deleted = await prisma.subtask.delete({
-      where: { id },
+    const deleted = await prisma.$transaction(async (tx) => {
+      const removed = await tx.subtask.delete({ where: { id } });
+      await tx.task.update({ where: { id: subtask.task.id }, data: { version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: subtask.task.workspaceId, projectId: subtask.task.projectId, taskId: subtask.task.id, actor,
+        action: 'subtask.deleted', details: { subtaskId: id, title: removed.title } }, tx);
+      return removed;
     });
-
-    await TaskService.incrementTaskVersion(subtask.task.id);
     await ShareService.touchPublicContent(subtask.task.id);
 
     return deleted;
@@ -1145,7 +1176,7 @@ export class TaskService {
       where: { id },
       include: {
         task: { select: { id: true, workspaceId: true, projectId: true } },
-        relatedTask: { select: { id: true } },
+        relatedTask: { select: { id: true, title: true } },
       },
     });
     if (!relation) throw new NotFoundError('Relação não encontrada.');
@@ -1165,6 +1196,10 @@ export class TaskService {
         where: { id: relation.relatedTaskId },
         data: { version: { increment: 1 } },
       });
+
+      await ActivityService.log({ workspaceId: relation.task.workspaceId, projectId: relation.task.projectId,
+        taskId: relation.taskId, actor, action: 'relation.deleted',
+        details: { relationId: id, type: relation.type, otherTaskId: relation.relatedTaskId, otherTaskTitle: relation.relatedTask.title } }, tx);
 
       return del;
     });
@@ -1550,7 +1585,7 @@ export class TaskService {
   static async deleteComment(id: string, actor: Actor) {
     const comment = await prisma.comment.findUnique({
       where: { id },
-      include: { task: { select: { id: true, workspaceId: true } } },
+      include: { task: { select: { id: true, workspaceId: true, projectId: true } } },
     });
     if (!comment) throw new NotFoundError('Comentário não encontrado.');
 
@@ -1560,11 +1595,13 @@ export class TaskService {
       authorId: comment.userId,
     });
 
-    const deleted = await prisma.comment.delete({
-      where: { id },
+    const deleted = await prisma.$transaction(async (tx) => {
+      const removed = await tx.comment.delete({ where: { id } });
+      await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: comment.task.projectId,
+        taskId: comment.task.id, actor, action: 'comment.deleted', details: { commentId: id } }, tx);
+      return removed;
     });
-
-    await TaskService.incrementTaskVersion(comment.task.id);
 
     return deleted;
   }
