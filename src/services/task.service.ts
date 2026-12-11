@@ -133,9 +133,7 @@ export class TaskService {
     await AccessService.assertCan(actor, 'read_task', { workspaceId });
     const { cursor, limit } = parsePaginationParams(options);
 
-    // Visão por pessoa: a política continua sendo `read_task` no workspace, então
-    // quem já lê as tarefas do workspace pode consultar a carga de outro membro.
-    // O padrão permanece o próprio ator.
+    // O padrão permanece o próprio ator. Consultar outra pessoa é restrito ao ADMIN.
     const requestedAssigneeId =
       typeof options?.assigneeId === 'string' && options.assigneeId.trim()
         ? options.assigneeId.trim()
@@ -143,6 +141,7 @@ export class TaskService {
     const assigneeId = requestedAssigneeId || actor.id;
 
     if (assigneeId !== actor.id) {
+      await AccessService.assertCan(actor, 'read_member_tasks', { workspaceId });
       const member = await prisma.workspaceMember.findUnique({
         where: { workspaceId_userId: { workspaceId, userId: assigneeId } },
         select: { userId: true },
@@ -297,6 +296,10 @@ export class TaskService {
         select: { position: true },
       });
       const position = lastTask ? lastTask.position + 1 : 0;
+      const column = await tx.column.findUniqueOrThrow({
+        where: { id: columnId },
+        select: { isDoneColumn: true },
+      });
 
       // 3. Cria a tarefa
       const created = await tx.task.create({
@@ -305,6 +308,7 @@ export class TaskService {
           workspaceId: project.workspaceId,
           projectId: project.id,
           columnId,
+          completedAt: column.isDoneColumn ? new Date() : null,
           title: data.title,
           description: data.description,
           priority: data.priority || Priority.NONE,
@@ -571,6 +575,14 @@ export class TaskService {
 
     try {
       const updated = await prisma.$transaction(async (tx) => {
+        if (data.columnId !== undefined && data.columnId !== existing.columnId) {
+          const [sourceColumn, targetColumn] = await Promise.all([
+            tx.column.findUniqueOrThrow({ where: { id: existing.columnId }, select: { isDoneColumn: true } }),
+            tx.column.findUniqueOrThrow({ where: { id: data.columnId }, select: { isDoneColumn: true } }),
+          ]);
+          if (!sourceColumn.isDoneColumn && targetColumn.isDoneColumn) updateData.completedAt = new Date();
+          if (sourceColumn.isDoneColumn && !targetColumn.isDoneColumn) updateData.completedAt = null;
+        }
         const task = await tx.task.update({
           where: whereClause,
           data: updateData,
@@ -729,6 +741,10 @@ export class TaskService {
             data: { orderVersion: { increment: 1 } },
           });
         } else {
+          const [sourceColumn, targetColumn] = await Promise.all([
+            tx.column.findUniqueOrThrow({ where: { id: existing.columnId }, select: { isDoneColumn: true } }),
+            tx.column.findUniqueOrThrow({ where: { id: targetColumnId }, select: { isDoneColumn: true } }),
+          ]);
           // Movimento entre colunas distintas
           // 1. Reordena coluna de origem
           const sourceTasks = await tx.task.findMany({
@@ -763,6 +779,8 @@ export class TaskService {
             where: { id: existing.id },
             data: {
               columnId: targetColumnId,
+              ...(!sourceColumn.isDoneColumn && targetColumn.isDoneColumn ? { completedAt: new Date() } : {}),
+              ...(sourceColumn.isDoneColumn && !targetColumn.isDoneColumn ? { completedAt: null } : {}),
               position: clampedPos,
               version: { increment: 1 },
             },

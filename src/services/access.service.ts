@@ -121,6 +121,7 @@ export class AccessService {
       'restore_project',
       'delete_project',
       'manage_columns',
+      'read_member_tasks',
       'manage_tags',
       'manage_labels',
       'manage_custom_fields',

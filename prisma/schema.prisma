@@ -156,6 +156,7 @@ model Task {
   position         Int             @default(0)
   startDate        DateTime?       @db.Date
   dueDate          DateTime?       @db.Date
+  completedAt      DateTime?
   estimatedMinutes Int?
   tags             String[]        @default([])
   isArchived       Boolean         @default(false)

@@ -23,6 +23,7 @@ export interface TaskInternalDTO {
   position: number;
   startDate: string | null;
   dueDate: string | null;
+  completedAt: string | null;
   /**
    * Prazo vencido segundo a data civil de "hoje" do workspace.
    * Opcional: só é devolvido quando a origem calcula o atraso (ex.: Minhas Tarefas)
@@ -120,6 +121,7 @@ export interface TaskCustomerAgentDTO {
   title: string;
   status: string;
   dueDate?: string | null;
+  completedAt: string | null;
   publicProgress?: number;
 }
 
@@ -256,6 +258,11 @@ export function toTaskInternalDTO(task: any): TaskInternalDTO | null {
     position: task.position,
     startDate: formatCivilDate(task.startDate),
     dueDate: formatCivilDate(task.dueDate),
+    completedAt: task.completedAt
+      ? typeof task.completedAt === 'string'
+        ? task.completedAt
+        : task.completedAt.toISOString()
+      : null,
     overdue: task.overdue === undefined || task.overdue === null ? undefined : Boolean(task.overdue),
     estimatedMinutes: task.estimatedMinutes ?? (task.estimatedHours != null ? Math.round(task.estimatedHours * 60) : null),
     estimatedHours: task.estimatedMinutes != null ? Number((task.estimatedMinutes / 60).toFixed(2)) : (task.estimatedHours ?? null),
@@ -364,6 +371,7 @@ export function toTaskCustomerAgentDTO(task: any): TaskCustomerAgentDTO | null {
     title: task.title,
     status: task.column?.name || 'Aberto',
     dueDate: formatCivilDate(task.dueDate),
+    completedAt: task.completedAt ? new Date(task.completedAt).toISOString() : null,
     publicProgress:
       task.subtaskProgress ??
       (task.totalSubtasks && task.totalSubtasks > 0
