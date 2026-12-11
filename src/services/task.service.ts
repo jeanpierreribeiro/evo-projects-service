@@ -668,6 +668,19 @@ export class TaskService {
           tx
         );
 
+        if (data.columnId !== undefined && data.columnId !== existing.columnId) {
+          const [sourceColumn, targetColumn] = await Promise.all([
+            tx.column.findUniqueOrThrow({ where: { id: existing.columnId }, select: { name: true } }),
+            tx.column.findUniqueOrThrow({ where: { id: data.columnId }, select: { name: true } }),
+          ]);
+          await ActivityService.log({
+            workspaceId: existing.workspaceId, projectId: existing.projectId, taskId: existing.id,
+            userId: actor.id, userName: (actor as any).name || 'Usuário', action: 'moved_task',
+            details: { sourceColumnId: existing.columnId, targetColumnId: data.columnId,
+              targetPosition: fullTask.position, sourceColumnName: sourceColumn.name, targetColumnName: targetColumn.name },
+          }, tx);
+        }
+
         return fullTask;
       });
 
@@ -816,6 +829,11 @@ export class TaskService {
         }
 
         // Auditoria transacional (E3.5-c)
+        const [sourceColumn, targetColumn] = await Promise.all([
+          tx.column.findUniqueOrThrow({ where: { id: existing.columnId }, select: { name: true } }),
+          tx.column.findUniqueOrThrow({ where: { id: targetColumnId }, select: { name: true } }),
+        ]);
+        const movedTask = await tx.task.findUniqueOrThrow({ where: { id: existing.id }, select: { position: true } });
         await ActivityService.log(
           {
             workspaceId: existing.workspaceId,
@@ -827,7 +845,9 @@ export class TaskService {
             details: {
               sourceColumnId: existing.columnId,
               targetColumnId,
-              targetPosition,
+              targetPosition: movedTask.position,
+              sourceColumnName: sourceColumn.name,
+              targetColumnName: targetColumn.name,
             },
           },
           tx
@@ -1081,6 +1101,10 @@ export class TaskService {
     if (task.projectId !== relatedTask.projectId) {
       throw new ValidationError('Tarefas relacionadas devem pertencer ao mesmo projeto.');
     }
+    const relatedTaskDetails = await prisma.task.findUniqueOrThrow({
+      where: { id: relatedTask.id },
+      select: { id: true, title: true, taskNumber: true, project: { select: { key: true } } },
+    });
 
     // Normalização canônica (3.4-c):
     // BLOCKS: salva no sentido "quem bloqueia -> quem é bloqueado"
@@ -1151,21 +1175,32 @@ export class TaskService {
         data: { version: { increment: 1 } },
       });
 
-      return created;
-    });
+      const taskType = upperType === 'BLOCKED_BY' ? 'BLOCKED_BY' : normalizedType;
+      const relatedType = normalizedType === RelationType.BLOCKS
+        ? (upperType === 'BLOCKED_BY' ? 'BLOCKS' : 'BLOCKED_BY')
+        : normalizedType;
+      for (const [current, other, perspective] of [
+        [task, relatedTask, taskType],
+        [relatedTask, task, relatedType],
+      ] as const) {
+        await ActivityService.log({
+          workspaceId: current.workspaceId,
+          projectId: current.projectId,
+          taskId: current.id,
+          actor,
+          action: 'created_relation',
+          details: {
+            type: perspective,
+            targetTaskId: other.id,
+            targetTaskNumber: other.taskNumber,
+            otherTaskId: other.id,
+            otherTaskTitle: other.title,
+            otherTaskKey: relatedTaskDetails.project.key ? `${relatedTaskDetails.project.key}-${other.taskNumber}` : null,
+          },
+        }, tx);
+      }
 
-    await ActivityService.log({
-      workspaceId: task.workspaceId,
-      projectId: task.projectId,
-      taskId: task.id,
-      userId: actor.id,
-      userName: (actor as any).name || 'Usuário',
-      action: 'created_relation',
-      details: {
-        type: normalizedType,
-        targetTaskId: relatedTask.id,
-        targetTaskNumber: relatedTask.taskNumber,
-      },
+      return created;
     });
 
     return relation;
@@ -1175,8 +1210,8 @@ export class TaskService {
     const relation = await prisma.taskRelation.findUnique({
       where: { id },
       include: {
-        task: { select: { id: true, workspaceId: true, projectId: true } },
-        relatedTask: { select: { id: true, title: true } },
+        task: { select: { id: true, title: true, taskNumber: true, workspaceId: true, projectId: true, project: { select: { key: true } } } },
+        relatedTask: { select: { id: true, title: true, taskNumber: true, project: { select: { key: true } } } },
       },
     });
     if (!relation) throw new NotFoundError('Relação não encontrada.');
@@ -1199,7 +1234,14 @@ export class TaskService {
 
       await ActivityService.log({ workspaceId: relation.task.workspaceId, projectId: relation.task.projectId,
         taskId: relation.taskId, actor, action: 'relation.deleted',
-        details: { relationId: id, type: relation.type, otherTaskId: relation.relatedTaskId, otherTaskTitle: relation.relatedTask.title } }, tx);
+        details: { relationId: id, type: relation.type, otherTaskId: relation.relatedTaskId, otherTaskTitle: relation.relatedTask.title,
+          otherTaskKey: relation.relatedTask.project.key ? `${relation.relatedTask.project.key}-${relation.relatedTask.taskNumber}` : null } }, tx);
+
+      await ActivityService.log({ workspaceId: relation.task.workspaceId, projectId: relation.task.projectId,
+        taskId: relation.relatedTaskId, actor, action: 'relation.deleted',
+        details: { relationId: id, type: relation.type === RelationType.BLOCKS ? 'BLOCKED_BY' : relation.type,
+          otherTaskId: relation.taskId, otherTaskTitle: relation.task.title,
+          otherTaskKey: relation.task.project.key ? `${relation.task.project.key}-${relation.task.taskNumber}` : null } }, tx);
 
       return del;
     });
