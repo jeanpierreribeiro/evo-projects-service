@@ -21,6 +21,31 @@ import { parseCivilDate, formatCivilDate, isOverdueCivil } from '../utils/dates.
 import { withProjectLock, withColumnsLock, withTransaction } from '../db/tx.js';
 import { wouldCreateBlockCycle } from '../utils/cycles.js';
 import { fireTaskColumnChange, fireTaskEvent } from '../ritmo/task-events.js';
+import { notifyHelperCardEntered, CardEnteredTriggerPayload } from './helpers-trigger.service.js';
+
+function buildHelperCardTrigger(
+  task: {
+    id: string;
+    projectId: string;
+    columnId: string;
+    taskNumber: number;
+    project?: { key?: string | null } | null;
+  },
+  eventKey: string,
+  actor: Actor
+): CardEnteredTriggerPayload {
+  return {
+    targetType: 'PROJECT_COLUMN',
+    eventKey,
+    containerId: task.projectId,
+    slotId: task.columnId,
+    cardType: 'project_task',
+    cardId: task.id,
+    cardCode: task.project?.key ? `${task.project.key}-${task.taskNumber}` : undefined,
+    actorUserId: actor.id,
+    actorName: 'name' in actor ? actor.name : undefined,
+  };
+}
 
 export class TaskService {
   static async listByProject(
@@ -417,6 +442,12 @@ export class TaskService {
       });
     }
 
+    if (task.columnId) {
+      void notifyHelperCardEntered(
+        buildHelperCardTrigger(task, `project_task:${task.id}:col:${task.columnId}:create`, actor)
+      );
+    }
+
     return toTaskInternalDTO(task);
   }
 
@@ -501,8 +532,9 @@ export class TaskService {
     }
 
     // Valida coluna se alterada
-    if (data.columnId && data.columnId !== existing.columnId) {
-      await AccessService.getAuthorizedColumn(data.columnId, actor, 'edit_task', existing.projectId);
+    const columnChanged = data.columnId !== undefined && data.columnId !== existing.columnId;
+    if (columnChanged) {
+      await AccessService.getAuthorizedColumn(data.columnId!, actor, 'edit_task', existing.projectId);
     }
 
     // Semântica de atualização parcial (E3.1-b):
@@ -709,6 +741,16 @@ export class TaskService {
         });
       }
 
+      if (columnChanged) {
+        void notifyHelperCardEntered(
+          buildHelperCardTrigger(
+            updated,
+            `project_task:${updated.id}:col:${updated.columnId}:v${updated.version ?? Date.now()}`,
+            actor
+          )
+        );
+      }
+
       return toTaskInternalDTO(updated);
     } catch (err: any) {
       if (err.code === 'P2025') {
@@ -869,6 +911,13 @@ export class TaskService {
     // Rítmo: movimento entre colunas pode concluir ou reabrir a tarefa (D8b)
     if (existing.columnId !== targetColumnId) {
       fireTaskColumnChange(existing.id, existing.columnId);
+      void notifyHelperCardEntered(
+        buildHelperCardTrigger(
+          updated,
+          `project_task:${updated.id}:col:${targetColumnId}:v${updated.version ?? Date.now()}`,
+          actor
+        )
+      );
     }
 
     return toTaskInternalDTO(updated);
