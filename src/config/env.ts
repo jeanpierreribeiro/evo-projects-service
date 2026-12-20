@@ -40,6 +40,10 @@ export const envSchema = z.object({
   PROJECTS_MCP_ENABLED: z.string().transform((v) => v === 'true' || v === '1').default('false'),
   PROJECTS_SHARING_ENABLED: z.string().transform((v) => v === 'true' || v === '1').default('false'),
   PROJECTS_UPLOADS_ENABLED: z.string().transform((v) => v === 'true' || v === '1').default('false'),
+
+  // Ajudantes (H2-5): gatilho não-bloqueante ao entrar em coluna
+  EVO_HELPERS_SERVICE_URL: z.string().optional(),
+  HELPERS_INTERNAL_TOKEN: z.string().optional(),
 });
 
 export function validateEnv(raw: Record<string, any>) {
@@ -70,6 +74,8 @@ const parsed = envSchema.safeParse({
   PROJECTS_MCP_ENABLED: process.env.PROJECTS_MCP_ENABLED,
   PROJECTS_SHARING_ENABLED: process.env.PROJECTS_SHARING_ENABLED,
   PROJECTS_UPLOADS_ENABLED: process.env.PROJECTS_UPLOADS_ENABLED,
+  EVO_HELPERS_SERVICE_URL: process.env.EVO_HELPERS_SERVICE_URL,
+  HELPERS_INTERNAL_TOKEN: process.env.HELPERS_INTERNAL_TOKEN,
 });
 
 if (!parsed.success) {
@@ -104,4 +110,8 @@ export const config = {
   projectsMcpEnabled: env.PROJECTS_MCP_ENABLED,
   projectsSharingEnabled: env.PROJECTS_SHARING_ENABLED,
   projectsUploadsEnabled: env.PROJECTS_UPLOADS_ENABLED,
+  helpers: {
+    url: env.EVO_HELPERS_SERVICE_URL?.trim().replace(/\/+$/, '') || undefined,
+    internalToken: env.HELPERS_INTERNAL_TOKEN?.trim() || undefined,
+  },
 };
