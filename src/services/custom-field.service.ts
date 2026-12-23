@@ -355,7 +355,7 @@ export class CustomFieldService {
   }): Promise<TaskCustomFieldValueDTO> {
     const { taskId, fieldId, value, actor } = params;
 
-    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task');
+    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task', undefined, undefined, [fieldId]);
 
     const field = await prisma.customField.findUnique({
       where: { id: fieldId },
@@ -433,10 +433,10 @@ export class CustomFieldService {
   }): Promise<TaskCustomFieldValueDTO[]> {
     const { taskId, values, actor } = params;
 
-    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task');
+    const fieldIds = Array.from(new Set(values.map((item) => item.fieldId)));
+    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task', undefined, undefined, fieldIds);
 
     // Valida todos os itens antes de gravar qualquer coisa
-    const fieldIds = Array.from(new Set(values.map((item) => item.fieldId)));
     const fields = await prisma.customField.findMany({ where: { id: { in: fieldIds } } });
     const fieldsById = new Map(fields.map((field) => [field.id, field]));
 

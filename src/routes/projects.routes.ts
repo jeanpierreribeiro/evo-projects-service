@@ -88,8 +88,8 @@ export async function projectsRoutes(fastify: FastifyInstance) {
           idempotencyKey
         );
 
-        const result = await IdempotencyService.runIdempotent(scopeKey, parsed.data, async () => {
-          const project = await ProjectService.createProject(workspaceId, parsed.data, actor);
+        const result = await IdempotencyService.runIdempotent(scopeKey, { workspaceId, ...parsed.data }, async (tx) => {
+          const project = await ProjectService.createProject(workspaceId, parsed.data, actor, tx);
           return { statusCode: 201, result: { data: project } };
         });
 

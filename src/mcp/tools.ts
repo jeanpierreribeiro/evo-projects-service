@@ -364,14 +364,16 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
         const scopeKey = IdempotencyService.buildScopeKey(
           actor.id,
           project.workspaceId,
-          'create_task',
+          `create_task:${args.projectId}`,
           args.idempotencyKey
         );
 
-        const res = await IdempotencyService.runIdempotent(scopeKey, taskData, async () => {
-          const created = await TaskService.createTask(args.projectId, taskData, actor);
+        const res = await IdempotencyService.runIdempotent(scopeKey, { projectId: args.projectId, ...taskData }, async (tx) => {
+          const created = await TaskService.createTask(args.projectId, taskData, actor, tx);
           return { statusCode: 201, result: { task: created } };
         });
+
+        if (!res.fromCache) await TaskService.publishCreatedTaskSideEffects(res.result.task, actor);
 
         return res.result;
       }

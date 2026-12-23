@@ -1,5 +1,5 @@
 import prisma from '../db/prisma.js';
-import { Priority, ApprovalStatus, RelationType } from '@prisma/client';
+import { Priority, ApprovalStatus, RelationType, Prisma } from '@prisma/client';
 import { ActivityService } from './activity.service.js';
 import { NotificationService } from './notification.service.js';
 import { AccessService } from './access.service.js';
@@ -261,7 +261,8 @@ export class TaskService {
         metadata?: any;
       };
     },
-    actor: Actor
+    actor: Actor,
+    transactionClient?: Prisma.TransactionClient
   ) {
     const project = await AccessService.getAuthorizedProject(projectId, actor, 'create_task');
 
@@ -288,7 +289,7 @@ export class TaskService {
     let assigneeName: string | null = null;
     let assigneeAvatar: string | null = null;
     if (data.assigneeId) {
-      const member = await prisma.workspaceMember.findUnique({
+      const member = await (transactionClient ?? prisma).workspaceMember.findUnique({
         where: {
           workspaceId_userId: {
             workspaceId: project.workspaceId,
@@ -309,7 +310,7 @@ export class TaskService {
     if (columnId) {
       await AccessService.getAuthorizedColumn(columnId, actor, 'create_task', project.id);
     } else {
-      const firstCol = await prisma.column.findFirst({
+      const firstCol = await (transactionClient ?? prisma).column.findFirst({
         where: { projectId: project.id },
         orderBy: { position: 'asc' },
       });
@@ -320,7 +321,7 @@ export class TaskService {
     const normalizedTags = data.tags ? normalizeTaskTags(data.tags) : [];
 
     // Executa em transação para alocação atômica de taskNumber sequencial por projeto (E3.3-c / T12)
-    const task = await prisma.$transaction(async (tx) => {
+    const createInTransaction = async (tx: Prisma.TransactionClient) => {
       // 1. Incrementa atomicamente o contador do projeto
       const proj = await tx.project.update({
         where: { id: project.id },
@@ -437,12 +438,20 @@ export class TaskService {
       );
 
       return fullTask;
-    });
+    };
+    const task = transactionClient
+      ? await createInTransaction(transactionClient)
+      : await prisma.$transaction(createInTransaction);
 
-    // Rítmo: tarefa criada já com contato do CRM vinculado (D8b)
+    if (!transactionClient) await this.publishCreatedTaskSideEffects(task, actor);
+
+    return toTaskInternalDTO(task);
+  }
+
+  /** Executa integrações e notificações somente depois que a criação foi confirmada. */
+  static async publishCreatedTaskSideEffects(task: any, actor: Actor) {
     fireTaskEvent('TASK_CREATED', task.id);
 
-    // PJ16: o novo responsável é avisado da atribuição (o autor da ação nunca é notificado)
     if (task.assigneeId) {
       await NotificationService.notifyTaskAssignment({
         workspaceId: task.workspaceId,
@@ -460,8 +469,6 @@ export class TaskService {
         buildHelperCardTrigger(task, `project_task:${task.id}:col:${task.columnId}:create`, actor)
       );
     }
-
-    return toTaskInternalDTO(task);
   }
 
   static async getTask(id: string, actor: Actor) {

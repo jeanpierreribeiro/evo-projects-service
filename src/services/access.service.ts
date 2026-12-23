@@ -403,7 +403,8 @@ export class AccessService {
     actor: Actor,
     action = 'read_task',
     expectedWorkspaceId?: string,
-    expectedProjectId?: string
+    expectedProjectId?: string,
+    fieldIds?: string[]
   ) {
     const task = await prisma.task.findUnique({
       where: { id: taskId },
@@ -469,6 +470,7 @@ export class AccessService {
     const role = await this.assertCan(actor, action, {
       workspaceId: task.workspaceId,
       projectId: task.projectId,
+      fieldIds,
       isProjectArchived: task.project?.isArchived,
       isWorkspaceArchived: task.project?.workspace?.isArchived,
     });

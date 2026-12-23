@@ -144,6 +144,23 @@ describe('E3.5-d / T20 - Idempotência Geral (IdempotencyService)', () => {
     expect(stored?.responseJson).toEqual({ shareId: 'share-1' });
   });
 
+  it('reverte a criação da tarefa se a gravação do registro idempotente falhar', async () => {
+    const scopeKey = `test-idem:${Date.now()}:rollback-task`;
+    const title = `Rollback idempotência ${Date.now()}`;
+    const before = await prisma.task.count({ where: { projectId, title } });
+
+    await expect(
+      IdempotencyService.runIdempotent(scopeKey, { projectId, title }, async (tx) => {
+        const task = await TaskService.createTask(projectId, { title, columnId }, actor, tx);
+        // statusCode inválido faz o Prisma recusar o upsert do registro, depois da
+        // mutação; a transação externa deve reverter a tarefa também.
+        return { statusCode: 'invalido' as unknown as number, result: { task } };
+      })
+    ).rejects.toThrow();
+
+    expect(await prisma.task.count({ where: { projectId, title } })).toBe(before);
+  });
+
   it('deve serializar requisições concorrentes para a mesma chave sem duplicar a operação', async () => {
     const scopeKey = `test-idem:${Date.now()}:concurrent`;
     const payload = { action: 'concurrent_job', key: 'parallel' };
