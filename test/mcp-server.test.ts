@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import crypto from 'node:crypto';
 import { buildApp } from '../src/app.js';
 import { config } from '../src/config/env.js';
@@ -11,9 +11,9 @@ import { UserActor } from '../src/types/auth.js';
 
 describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4.3 / E4.4)', () => {
   const app = buildApp();
-  let workspace: any;
-  let project: any;
   let adminActor: UserActor;
+  let workspaceId: string;
+  let projectId: string;
 
   // Credenciais de teste
   let fullPrincipal: any;
@@ -27,57 +27,59 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
   const testOrigin = 'http://localhost:5173';
   const maliciousOrigin = 'https://malicious-attacker-site.com';
-  const crmInstanceId = `crm-inst-${Date.now()}`;
+  const crmInstanceId = `crm-inst-${crypto.randomUUID()}`;
+
+  beforeAll(async () => {
+    workspaceId = crypto.randomUUID();
+    const adminUserId = crypto.randomUUID();
+    projectId = crypto.randomUUID();
+    const suffix = crypto.randomUUID();
+    await prisma.workspace.create({
+      data: { id: workspaceId, name: `MCP fixture ${suffix}`, slug: `mcp-fixture-${suffix}` },
+    });
+    await prisma.workspaceMember.create({
+      data: {
+        workspaceId,
+        userId: adminUserId,
+        email: `mcp-${adminUserId}@test.local`,
+        name: `MCP Admin ${suffix}`,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+      },
+    });
+    adminActor = { type: 'user', id: adminUserId, role: 'ADMIN', tokenWorkspaceId: workspaceId };
+    await prisma.project.create({
+      data: {
+        id: projectId,
+        workspaceId,
+        name: `Projeto MCP ${suffix}`,
+        slug: `projeto-mcp-${suffix}`,
+        key: 'MCP',
+        columns: { create: [
+          { name: 'Backlog', position: 0 },
+          { name: 'A Fazer', position: 1 },
+          { name: 'Em Andamento', position: 2 },
+          { name: 'Concluído', position: 3, isDoneColumn: true },
+        ] },
+      },
+    });
+  });
 
   beforeEach(async () => {
     config.projectsMcpEnabled = true;
     config.projectsSharingEnabled = true;
 
-    // Obtém workspace e admin
-    const ws = await prisma.workspace.findFirst({
-      where: {
-        slug: 'operacao-principal',
-        members: { some: { status: 'ACTIVE', role: 'ADMIN' } },
-      },
-      include: {
-        members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { where: { isArchived: false, deletedAt: null } },
-      },
-    });
-
-    if (!ws || ws.members.length === 0) {
-      throw new Error('Ambiente de teste sem workspace ativo.');
-    }
-
-    workspace = ws;
-    const admin = ws.members[0];
-    adminActor = {
-      type: 'user',
-      id: admin.userId,
-      role: 'ADMIN',
-      tokenWorkspaceId: ws.id,
-    };
-
-    project = ws.projects[0];
-    if (!project) {
-      project = await ProjectService.createProject(
-        ws.id,
-        { name: 'Projeto MCP Teste' },
-        adminActor
-      );
-    }
-
     // 1. ServicePrincipal Completo (todas as ferramentas + canShare)
     fullPrincipal = await IntegrationService.createPrincipal(adminActor, {
-      workspaceId: workspace.id,
-      name: `MCP Full Agent ${Date.now()}`,
+      workspaceId,
+      name: `MCP Full Agent ${crypto.randomUUID()}`,
       description: 'Agente MCP com acesso total',
     });
     const fullCred = await IntegrationService.issueCredential(adminActor, fullPrincipal.id, 7);
     fullRawKey = fullCred.secretKey;
 
     await IntegrationService.createGrant(adminActor, fullPrincipal.id, {
-      workspaceId: workspace.id,
+      workspaceId,
       tools: ['list_workspaces', 'list_projects', 'list_tasks', 'get_task', 'create_task', 'update_task', 'create_task_share', 'resolve_workspace'],
       canShare: true,
       mode: 'autonomous',
@@ -85,15 +87,15 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     // 2. ServicePrincipal Restrito (apenas leitura, sem canShare)
     restrictedPrincipal = await IntegrationService.createPrincipal(adminActor, {
-      workspaceId: workspace.id,
-      name: `MCP ReadOnly Agent ${Date.now()}`,
+      workspaceId,
+      name: `MCP ReadOnly Agent ${crypto.randomUUID()}`,
       description: 'Agente restrito apenas para leitura',
     });
     const restCred = await IntegrationService.issueCredential(adminActor, restrictedPrincipal.id, 7);
     restrictedRawKey = restCred.secretKey;
 
     await IntegrationService.createGrant(adminActor, restrictedPrincipal.id, {
-      workspaceId: workspace.id,
+      workspaceId,
       tools: ['list_workspaces', 'list_projects', 'list_tasks', 'get_task'],
       canShare: false,
       mode: 'autonomous',
@@ -101,15 +103,15 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     // 3. ServicePrincipal Modo Atendimento ao Cliente (customer_agent)
     customerAgentPrincipal = await IntegrationService.createPrincipal(adminActor, {
-      workspaceId: workspace.id,
-      name: `MCP WhatsApp Bot ${Date.now()}`,
+      workspaceId,
+      name: `MCP WhatsApp Bot ${crypto.randomUUID()}`,
       description: 'Bot de atendimento a clientes via WhatsApp',
     });
     const custCred = await IntegrationService.issueCredential(adminActor, customerAgentPrincipal.id, 7);
     customerAgentRawKey = custCred.secretKey;
 
     await IntegrationService.createGrant(adminActor, customerAgentPrincipal.id, {
-      workspaceId: workspace.id,
+      workspaceId,
       tools: ['list_tasks', 'get_task', 'create_task', 'create_task_share', 'resolve_workspace'],
       canShare: true,
       mode: 'customer_agent',
@@ -227,7 +229,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
           method: 'tools/call',
           params: {
             name: 'create_task',
-            arguments: { projectId: project.id, title: 'Invasão não autorizada' },
+            arguments: { projectId, title: 'Invasão não autorizada' },
           },
           id: 4,
         },
@@ -252,7 +254,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
           params: {
             name: 'create_task',
             arguments: {
-              projectId: project.id,
+              projectId,
               title: 'Tarefa DryRun',
               dryRun: true,
             },
@@ -271,7 +273,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     it('tools/call deve executar create_task_share e emitir link e PIN quando canShare for true', async () => {
       const task = await TaskService.createTask(
-        project.id,
+        projectId,
         { title: 'Tarefa para Share MCP' },
         adminActor
       );
@@ -307,7 +309,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('P4-8: create_task_share via MCP respeita PROJECTS_SHARING_ENABLED', async () => {
-      const task = await TaskService.createTask(project.id, { title: 'Share desabilitado' }, adminActor);
+      const task = await TaskService.createTask(projectId, { title: 'Share desabilitado' }, adminActor);
       const before = await prisma.taskShare.count({ where: { taskId: task.id } });
       config.projectsSharingEnabled = false;
 
@@ -327,10 +329,10 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     it('P4-9: resolve_workspace não revela destino fora dos workspaces concedidos', async () => {
       const otherProject = await prisma.project.findFirst({
-        where: { workspaceId: { not: workspace.id }, isArchived: false, deletedAt: null },
+        where: { workspaceId: { not: workspaceId }, isArchived: false, deletedAt: null },
       });
       if (!otherProject) throw new Error('Teste requer projeto ativo em outro workspace.');
-      const conversationId = `resolve-outside-${Date.now()}`;
+      const conversationId = `resolve-outside-${crypto.randomUUID()}`;
       await prisma.conversationProjectContext.create({
         data: {
           crmInstanceId, crmConversationId: conversationId,
@@ -339,7 +341,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       });
       const result = await executeMcpTool('resolve_workspace', { crmInstanceId, crmConversationId: conversationId }, {
         type: 'service', id: fullPrincipal.id, name: fullPrincipal.name,
-        allowedWorkspaces: [workspace.id], allowedTools: ['resolve_workspace'],
+        allowedWorkspaces: [workspaceId], allowedTools: ['resolve_workspace'],
       });
 
       expect(result.status).toBe('NOT_FOUND');
@@ -348,7 +350,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
       const unlinkedUserResult = await executeMcpTool('resolve_workspace', {
         crmInstanceId, crmConversationId: conversationId,
-      }, { type: 'user', id: `unlinked-${Date.now()}` });
+      }, { type: 'user', id: `unlinked-${crypto.randomUUID()}` });
       expect(unlinkedUserResult.status).toBe('NOT_FOUND');
     });
 
@@ -390,12 +392,12 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('customer_agent: consultas devem restringir estritamente ao escopo do contato do transporte', async () => {
-      const contact1 = `wa-contact-${Date.now()}`;
-      const contact2 = `wa-contact-other-${Date.now()}`;
+      const contact1 = `wa-contact-${crypto.randomUUID()}`;
+      const contact2 = `wa-contact-other-${crypto.randomUUID()}`;
 
       // Cria tarefa para contact1
       const task1 = await TaskService.createTask(
-        project.id,
+        projectId,
         {
           title: 'Meu Pedido WhatsApp 1',
           crmContext: { crmInstanceId, crmContactId: contact1 },
@@ -405,7 +407,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
       // Cria tarefa para contact2
       const task2 = await TaskService.createTask(
-        project.id,
+        projectId,
         {
           title: 'Pedido Confidencial do Cliente 2',
           crmContext: { crmInstanceId, crmContactId: contact2 },
@@ -447,34 +449,34 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('P4-10: customer_agent sem contexto CRM não cria tarefa, inclusive em dry-run', async () => {
-      const before = await prisma.task.count({ where: { projectId: project.id, title: 'Sem contexto CRM' } });
+      const before = await prisma.task.count({ where: { projectId, title: 'Sem contexto CRM' } });
       const actor = {
         type: 'service' as const, id: customerAgentPrincipal.id, name: customerAgentPrincipal.name,
-        mode: 'customer_agent' as const, allowedWorkspaces: [workspace.id],
+        mode: 'customer_agent' as const, allowedWorkspaces: [workspaceId],
         allowedTools: ['create_task'], canShare: true,
       };
 
       await expect(executeMcpTool('create_task', {
-        projectId: project.id, title: 'Sem contexto CRM',
+        projectId, title: 'Sem contexto CRM',
       }, actor)).rejects.toThrow(/Contexto CRM/);
       await expect(executeMcpTool('create_task', {
-        projectId: project.id, title: 'Sem contexto CRM', dryRun: true,
+        projectId, title: 'Sem contexto CRM', dryRun: true,
       }, actor)).rejects.toThrow(/Contexto CRM/);
-      expect(await prisma.task.count({ where: { projectId: project.id, title: 'Sem contexto CRM' } })).toBe(before);
+      expect(await prisma.task.count({ where: { projectId, title: 'Sem contexto CRM' } })).toBe(before);
 
       await expect(executeMcpTool('create_task', {
-        projectId: project.id, title: 'Instância sem contato',
+        projectId, title: 'Instância sem contato',
       }, { ...actor, crmContext: { crmInstanceId } })).rejects.toThrow(/Contexto CRM/);
     });
 
     it('P4-10: customer_agent com contexto completo cria tarefa vinculada ao CRM', async () => {
-      const crmContactId = `customer-agent-contact-${Date.now()}`;
-      const crmConversationId = `customer-agent-conv-${Date.now()}`;
+      const crmContactId = `customer-agent-contact-${crypto.randomUUID()}`;
+      const crmConversationId = `customer-agent-conv-${crypto.randomUUID()}`;
       const result = await executeMcpTool('create_task', {
-        projectId: project.id, title: 'Com contexto CRM completo',
+        projectId, title: 'Com contexto CRM completo',
       }, {
         type: 'service', id: customerAgentPrincipal.id, name: customerAgentPrincipal.name,
-        mode: 'customer_agent', allowedWorkspaces: [workspace.id],
+        mode: 'customer_agent', allowedWorkspaces: [workspaceId],
         allowedTools: ['create_task'], canShare: true,
         crmContext: { crmInstanceId, crmContactId, crmConversationId },
       });
@@ -484,18 +486,18 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('customer_agent com grant de projeto não lista tarefa vinculada fora do projeto concedido', async () => {
-      const secondProject = await ProjectService.createProject(workspace.id, { name: `Projeto MCP isolado ${Date.now()}` }, adminActor);
+      const secondProject = await ProjectService.createProject(workspaceId, { name: `Projeto MCP isolado ${crypto.randomUUID()}` }, adminActor);
       const otherWorkspace = await prisma.workspace.create({ data: {
-        name: `MCP cross workspace ${Date.now()}`,
-        slug: `mcp-cross-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `MCP cross workspace ${crypto.randomUUID()}`,
+        slug: `mcp-cross-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 6)}`,
       } });
       await prisma.workspaceMember.create({ data: {
         workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-admin@test.local',
         name: 'MCP Admin', role: 'ADMIN', status: 'ACTIVE',
       } });
-      const foreignProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto MCP externo ${Date.now()}` }, adminActor);
-      const contact = `scope-contact-${Date.now()}`;
-      const allowedTask = await TaskService.createTask(project.id, {
+      const foreignProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto MCP externo ${crypto.randomUUID()}` }, adminActor);
+      const contact = `scope-contact-${crypto.randomUUID()}`;
+      const allowedTask = await TaskService.createTask(projectId, {
         title: 'Tarefa do projeto autorizado', crmContext: { crmInstanceId, crmContactId: contact },
       }, adminActor);
       const deniedTask = await TaskService.createTask(secondProject.id, {
@@ -504,10 +506,10 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       const foreignTask = await TaskService.createTask(foreignProject.id, {
         title: 'Tarefa fora do workspace autorizado', crmContext: { crmInstanceId, crmContactId: contact },
       }, adminActor);
-      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Project scope ${Date.now()}` });
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Project scope ${crypto.randomUUID()}` });
       const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
       await IntegrationService.createGrant(adminActor, principal.id, {
-        workspaceId: workspace.id, projectId: project.id, tools: ['list_tasks', 'get_task'], mode: 'customer_agent',
+        workspaceId: workspaceId, projectId: projectId, tools: ['list_tasks', 'get_task'], mode: 'customer_agent',
       });
 
       const response = await app.inject({
@@ -525,25 +527,25 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('grant interno em A mantém list_tasks/get_task internos mesmo com atendimento em B', async () => {
-      const mixedCrmInstanceId = `crm-n2-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const mixedCrmInstanceId = `crm-n2-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 7)}`;
       const otherWorkspace = await prisma.workspace.create({ data: {
-        name: `MCP mixed mode ${Date.now()}`, slug: `mcp-mixed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `MCP mixed mode ${crypto.randomUUID()}`, slug: `mcp-mixed-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 6)}`,
       } });
       await prisma.workspaceMember.create({ data: {
         workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-admin@test.local',
         name: 'MCP Admin', role: 'ADMIN', status: 'ACTIVE',
       } });
-      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto atendimento ${Date.now()}` }, adminActor);
-      const internalTask = await TaskService.createTask(project.id, { title: `Interna A ${Date.now()}` }, adminActor);
-      const customerContact = `contact-b-${Date.now()}`;
+      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto atendimento ${crypto.randomUUID()}` }, adminActor);
+      const internalTask = await TaskService.createTask(projectId, { title: `Interna A ${crypto.randomUUID()}` }, adminActor);
+      const customerContact = `contact-b-${crypto.randomUUID()}`;
       const customerTask = await TaskService.createTask(otherProject.id, {
-        title: `Atendimento B ${Date.now()}`, crmContext: { crmInstanceId: mixedCrmInstanceId, crmContactId: customerContact },
+        title: `Atendimento B ${crypto.randomUUID()}`, crmContext: { crmInstanceId: mixedCrmInstanceId, crmContactId: customerContact },
       }, adminActor);
       for (const internalMode of ['internal', 'autonomous'] as const) {
-        const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Mixed ${internalMode} ${Date.now()}` });
+        const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Mixed ${internalMode} ${crypto.randomUUID()}` });
         const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
         await IntegrationService.createGrant(adminActor, principal.id, {
-          workspaceId: workspace.id, tools: ['list_tasks', 'get_task'], mode: internalMode,
+          workspaceId: workspaceId, tools: ['list_tasks', 'get_task'], mode: internalMode,
         });
         await IntegrationService.createGrant(adminActor, principal.id, {
           workspaceId: otherWorkspace.id, tools: ['list_tasks', 'get_task'], mode: 'customer_agent',
@@ -556,7 +558,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
         expect(JSON.parse(get.json().result.content[0].text).task.id).toBe(internalTask.id);
         const list = await app.inject({ method: 'POST', url: '/mcp', headers,
           payload: { jsonrpc: '2.0', method: 'tools/call', id: 88,
-            params: { name: 'list_tasks', arguments: { projectId: project.id } } } });
+            params: { name: 'list_tasks', arguments: { projectId: projectId } } } });
         expect(list.statusCode).toBe(200);
         const listed = JSON.parse(list.json().result.content[0].text).tasks.map((task: any) => task.taskId ?? task.id);
         expect(listed).toContain(internalTask.id);
@@ -572,26 +574,26 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     it('cada ferramenta MCP exige seu próprio grant no projeto solicitado', async () => {
       const otherWorkspace = await prisma.workspace.create({ data: {
-        name: `MCP exact tool ${Date.now()}`, slug: `mcp-exact-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `MCP exact tool ${crypto.randomUUID()}`, slug: `mcp-exact-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 6)}`,
       } });
       await prisma.workspaceMember.create({ data: {
         workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-exact@test.local',
         name: 'MCP Exact Admin', role: 'ADMIN', status: 'ACTIVE',
       } });
-      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto exact ${Date.now()}` }, adminActor);
-      const otherTask = await TaskService.createTask(otherProject.id, { title: `Tarefa exact ${Date.now()}` }, adminActor);
-      const listPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Exact list tool ${Date.now()}` });
+      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto exact ${crypto.randomUUID()}` }, adminActor);
+      const otherTask = await TaskService.createTask(otherProject.id, { title: `Tarefa exact ${crypto.randomUUID()}` }, adminActor);
+      const listPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Exact list tool ${crypto.randomUUID()}` });
       const listCredential = await IntegrationService.issueCredential(adminActor, listPrincipal.id, 7);
       await IntegrationService.createGrant(adminActor, listPrincipal.id, {
-        workspaceId: workspace.id, projectId: project.id, tools: ['list_tasks'], mode: 'autonomous',
+        workspaceId: workspaceId, projectId: projectId, tools: ['list_tasks'], mode: 'autonomous',
       });
       await IntegrationService.createGrant(adminActor, listPrincipal.id, {
         workspaceId: otherWorkspace.id, projectId: otherProject.id, tools: ['list_projects'], mode: 'autonomous',
       });
-      const getPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Exact get tool ${Date.now()}` });
+      const getPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Exact get tool ${crypto.randomUUID()}` });
       const getCredential = await IntegrationService.issueCredential(adminActor, getPrincipal.id, 7);
       await IntegrationService.createGrant(adminActor, getPrincipal.id, {
-        workspaceId: workspace.id, projectId: project.id, tools: ['get_task'], mode: 'autonomous',
+        workspaceId: workspaceId, projectId: projectId, tools: ['get_task'], mode: 'autonomous',
       });
       await IntegrationService.createGrant(adminActor, getPrincipal.id, {
         workspaceId: otherWorkspace.id, projectId: otherProject.id, tools: ['list_tasks'], mode: 'autonomous',
@@ -611,24 +613,24 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('list_tasks sem projectId usa somente grants de atendimento com contexto CRM', async () => {
-      const mixedInstance = `crm-mixed-list-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const mixedInstance = `crm-mixed-list-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 7)}`;
       const otherWorkspace = await prisma.workspace.create({ data: {
-        name: `MCP mixed list ${Date.now()}`, slug: `mcp-mixlist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `MCP mixed list ${crypto.randomUUID()}`, slug: `mcp-mixlist-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 6)}`,
       } });
       await prisma.workspaceMember.create({ data: {
         workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-mixlist@test.local',
         name: 'MCP Mixed List Admin', role: 'ADMIN', status: 'ACTIVE',
       } });
-      const customerProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto CRM ${Date.now()}` }, adminActor);
-      const contactId = `contact-mixlist-${Date.now()}`;
+      const customerProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto CRM ${crypto.randomUUID()}` }, adminActor);
+      const contactId = `contact-mixlist-${crypto.randomUUID()}`;
       const customerTask = await TaskService.createTask(customerProject.id, {
-        title: `Tarefa CRM ${Date.now()}`, crmContext: { crmInstanceId: mixedInstance, crmContactId: contactId },
+        title: `Tarefa CRM ${crypto.randomUUID()}`, crmContext: { crmInstanceId: mixedInstance, crmContactId: contactId },
       }, adminActor);
-      const internalTask = await TaskService.createTask(project.id, { title: `Tarefa interna ${Date.now()}` }, adminActor);
-      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Mixed list ${Date.now()}` });
+      const internalTask = await TaskService.createTask(projectId, { title: `Tarefa interna ${crypto.randomUUID()}` }, adminActor);
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Mixed list ${crypto.randomUUID()}` });
       const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
       await IntegrationService.createGrant(adminActor, principal.id, {
-        workspaceId: workspace.id, projectId: project.id, tools: ['list_tasks'], mode: 'internal',
+        workspaceId: workspaceId, projectId: projectId, tools: ['list_tasks'], mode: 'internal',
       });
       await IntegrationService.createGrant(adminActor, principal.id, {
         workspaceId: otherWorkspace.id, projectId: customerProject.id, tools: ['list_tasks'], mode: 'customer_agent',
@@ -646,33 +648,33 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     it('customer_agent não cria via REST sem contexto CRM confiável', async () => {
       const response = await app.inject({
-        method: 'POST', url: `/api/v1/projects/projects/${project.id}/tasks`,
+        method: 'POST', url: `/api/v1/projects/projects/${projectId}/tasks`,
         headers: { authorization: `Bearer ${customerAgentRawKey}` },
-        payload: { title: `REST sem CRM ${Date.now()}` },
+        payload: { title: `REST sem CRM ${crypto.randomUUID()}` },
       });
       expect(response.statusCode).toBe(400);
     });
 
     it('customer_agent sem contexto no transporte não cria nem valida dry-run via MCP', async () => {
-      const title = `MCP sem CRM ${Date.now()}`;
-      const before = await prisma.task.count({ where: { projectId: project.id, title } });
+      const title = `MCP sem CRM ${crypto.randomUUID()}`;
+      const before = await prisma.task.count({ where: { projectId: projectId, title } });
       const response = await app.inject({
         method: 'POST', url: '/mcp',
         headers: { authorization: `Bearer ${customerAgentRawKey}`, origin: testOrigin },
         payload: { jsonrpc: '2.0', method: 'tools/call', id: 86,
-          params: { name: 'create_task', arguments: { projectId: project.id, title, dryRun: true } } },
+          params: { name: 'create_task', arguments: { projectId: projectId, title, dryRun: true } } },
       });
       expect(response.statusCode).toBe(400);
       expect(response.json().error?.message).toContain('Contexto CRM');
-      expect(await prisma.task.count({ where: { projectId: project.id, title } })).toBe(before);
+      expect(await prisma.task.count({ where: { projectId: projectId, title } })).toBe(before);
     });
 
     it('um único grant de projeto com canShare autoriza share pelo MCP e REST', async () => {
-      const task = await TaskService.createTask(project.id, { title: `Share por projeto ${Date.now()}` }, adminActor);
-      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Share project ${Date.now()}` });
+      const task = await TaskService.createTask(projectId, { title: `Share por projeto ${crypto.randomUUID()}` }, adminActor);
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Share project ${crypto.randomUUID()}` });
       const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
       await IntegrationService.createGrant(adminActor, principal.id, {
-        workspaceId: workspace.id, projectId: project.id, tools: ['create_task_share'], canShare: true, mode: 'autonomous',
+        workspaceId: workspaceId, projectId: projectId, tools: ['create_task_share'], canShare: true, mode: 'autonomous',
       });
       const mcp = await app.inject({
         method: 'POST', url: '/mcp',
@@ -691,10 +693,10 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('N4: share legado com hash sem taskId reproduz o resultado redigido só para a tarefa original', async () => {
-      const task = await TaskService.createTask(project.id, { title: `Share legado ${Date.now()}` }, adminActor);
-      const otherTask = await TaskService.createTask(project.id, { title: `Share alvo distinto ${Date.now()}` }, adminActor);
-      const idempotencyKey = `legacy-share-${Date.now()}`;
-      const scopeKey = `${fullPrincipal.id}:${workspace.id}:create_share:${idempotencyKey}`;
+      const task = await TaskService.createTask(projectId, { title: `Share legado ${crypto.randomUUID()}` }, adminActor);
+      const otherTask = await TaskService.createTask(projectId, { title: `Share alvo distinto ${crypto.randomUUID()}` }, adminActor);
+      const idempotencyKey = `legacy-share-${crypto.randomUUID()}`;
+      const scopeKey = `${fullPrincipal.id}:${workspaceId}:create_share:${idempotencyKey}`;
       const first = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${task.id}/shares`,
         headers: { authorization: `Bearer ${fullRawKey}`, 'idempotency-key': idempotencyKey }, payload: {} });
       expect(first.statusCode).toBe(201);
@@ -716,16 +718,16 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
 
     it('grants com ferramentas e workspaces distintos não se combinam e respeitam a ordem', async () => {
       const otherWorkspace = await prisma.workspace.create({
-        data: { name: `MCP grant workspace ${Date.now()}`, slug: `mcp-grant-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` },
+        data: { name: `MCP grant workspace ${crypto.randomUUID()}`, slug: `mcp-grant-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 6)}` },
       });
       await prisma.workspaceMember.create({ data: {
         workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-admin@test.local',
         name: 'MCP Admin', role: 'ADMIN', status: 'ACTIVE',
       } });
-      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `MCP resolve ${Date.now()}` }, adminActor);
-      const ungrantedProject = await ProjectService.createProject(otherWorkspace.id, { name: `MCP ungranted ${Date.now()}` }, adminActor);
-      const conversation = `mcp-scope-conversation-${Date.now()}`;
-      const ungrantedConversation = `mcp-ungranted-conversation-${Date.now()}`;
+      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `MCP resolve ${crypto.randomUUID()}` }, adminActor);
+      const ungrantedProject = await ProjectService.createProject(otherWorkspace.id, { name: `MCP ungranted ${crypto.randomUUID()}` }, adminActor);
+      const conversation = `mcp-scope-conversation-${crypto.randomUUID()}`;
+      const ungrantedConversation = `mcp-ungranted-conversation-${crypto.randomUUID()}`;
       await prisma.conversationProjectContext.create({ data: {
         crmInstanceId, crmConversationId: conversation, workspaceId: otherWorkspace.id,
         projectId: otherProject.id, active: true,
@@ -736,10 +738,10 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       } });
 
       for (const reverse of [false, true]) {
-        const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Split grants ${reverse} ${Date.now()}` });
+        const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Split grants ${reverse} ${crypto.randomUUID()}` });
         const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
         const first = async () => IntegrationService.createGrant(adminActor, principal.id, {
-          workspaceId: workspace.id, tools: ['list_workspaces'], mode: 'autonomous',
+          workspaceId: workspaceId, tools: ['list_workspaces'], mode: 'autonomous',
         });
         const second = async () => IntegrationService.createGrant(adminActor, principal.id, {
           workspaceId: otherWorkspace.id, projectId: otherProject.id, tools: ['resolve_workspace'], mode: 'customer_agent',
@@ -752,7 +754,7 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
             params: { name: 'list_workspaces', arguments: {} } } });
         expect(list.statusCode).toBe(200);
         const listed = JSON.parse(list.json().result.content[0].text).workspaces.map((item: any) => item.id);
-        expect(listed).toContain(workspace.id);
+        expect(listed).toContain(workspaceId);
         expect(listed).not.toContain(otherWorkspace.id);
 
         const resolved = await app.inject({ method: 'POST', url: '/mcp',
@@ -772,29 +774,29 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('N3: resolução filtra vínculos de workspace por grant aplicável antes de medir ambiguidade', async () => {
-      const n3CrmInstanceId = `crm-n3-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const n3CrmInstanceId = `crm-n3-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 7)}`;
       const otherWorkspace = await prisma.workspace.create({ data: {
-        name: `CRM candidates ${Date.now()}`, slug: `crm-candidates-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `CRM candidates ${crypto.randomUUID()}`, slug: `crm-candidates-${crypto.randomUUID()}-${Math.random().toString(36).slice(2, 6)}`,
       } });
       await prisma.workspaceMember.create({ data: {
         workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-admin@test.local',
         name: 'MCP Admin', role: 'ADMIN', status: 'ACTIVE',
       } });
-      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `CRM project grant ${Date.now()}` }, adminActor);
-      const projectConversation = `crm-project-conversation-${Date.now()}`;
+      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `CRM project grant ${crypto.randomUUID()}` }, adminActor);
+      const projectConversation = `crm-project-conversation-${crypto.randomUUID()}`;
       await prisma.conversationProjectContext.create({ data: {
         crmInstanceId: n3CrmInstanceId, crmConversationId: projectConversation, workspaceId: otherWorkspace.id,
         projectId: otherProject.id, active: true,
       } });
-      const contact = `ambiguous-contact-${Date.now()}`;
+      const contact = `ambiguous-contact-${crypto.randomUUID()}`;
       await prisma.workspaceContactLink.createMany({ data: [
-        { workspaceId: workspace.id, crmInstanceId: n3CrmInstanceId, crmContactId: contact },
+        { workspaceId: workspaceId, crmInstanceId: n3CrmInstanceId, crmContactId: contact },
         { workspaceId: otherWorkspace.id, crmInstanceId: n3CrmInstanceId, crmContactId: contact },
       ] });
-      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `CRM scoped resolve ${Date.now()}` });
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `CRM scoped resolve ${crypto.randomUUID()}` });
       const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
       await IntegrationService.createGrant(adminActor, principal.id, {
-        workspaceId: workspace.id, tools: ['resolve_workspace'], mode: 'autonomous',
+        workspaceId: workspaceId, tools: ['resolve_workspace'], mode: 'autonomous',
       });
       await IntegrationService.createGrant(adminActor, principal.id, {
         workspaceId: otherWorkspace.id, projectId: otherProject.id, tools: ['resolve_workspace'], mode: 'customer_agent',
@@ -805,14 +807,14 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
           params: { name: 'resolve_workspace', arguments: { crmInstanceId: n3CrmInstanceId, crmContactId: contact } } } });
       expect(response.statusCode).toBe(200);
       expect(JSON.parse(response.json().result.content[0].text)).toMatchObject({
-        status: 'FOUND', destination: { workspaceId: workspace.id },
+        status: 'FOUND', destination: { workspaceId: workspaceId },
       });
 
       for (const grant of [
         { workspaceId: otherWorkspace.id, projectId: otherProject.id },
-        { workspaceId: workspace.id },
+        { workspaceId: workspaceId },
       ]) {
-        const isolatedPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `CRM isolated ${Date.now()}` });
+        const isolatedPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `CRM isolated ${crypto.randomUUID()}` });
         const isolatedCredential = await IntegrationService.issueCredential(adminActor, isolatedPrincipal.id, 7);
         await IntegrationService.createGrant(adminActor, isolatedPrincipal.id, {
           ...grant, tools: ['resolve_workspace'], mode: 'autonomous',
@@ -832,9 +834,9 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('customer_agent: create_task_share deve exigir entrega de link e PIN em mensagens separadas', async () => {
-      const contactA = `wa-contact-share-${Date.now()}`;
+      const contactA = `wa-contact-share-${crypto.randomUUID()}`;
       const task = await TaskService.createTask(
-        project.id,
+        projectId,
         {
           title: 'Suporte Técnico Cliente',
           crmContext: { crmInstanceId, crmContactId: contactA },
@@ -870,14 +872,14 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     it('N7: instrução de entrega usa o grant customer_agent aplicável à tarefa', async () => {
-      const task = await TaskService.createTask(project.id, { title: `Share mixed ${Date.now()}` }, adminActor);
-      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Share mixed ${Date.now()}` });
+      const task = await TaskService.createTask(projectId, { title: `Share mixed ${crypto.randomUUID()}` }, adminActor);
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspaceId, name: `Share mixed ${crypto.randomUUID()}` });
       const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
       await IntegrationService.createGrant(adminActor, principal.id, {
-        workspaceId: workspace.id, projectId: project.id, tools: ['create_task_share'], canShare: true, mode: 'customer_agent',
+        workspaceId: workspaceId, projectId: projectId, tools: ['create_task_share'], canShare: true, mode: 'customer_agent',
       });
       await IntegrationService.createGrant(adminActor, principal.id, {
-        workspaceId: workspace.id, tools: ['list_workspaces'], mode: 'autonomous',
+        workspaceId: workspaceId, tools: ['list_workspaces'], mode: 'autonomous',
       });
       const response = await app.inject({ method: 'POST', url: '/mcp',
         headers: { authorization: `Bearer ${credential.secretKey}`, origin: testOrigin },
