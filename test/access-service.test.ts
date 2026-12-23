@@ -78,9 +78,9 @@ describe('E1.4 - AccessService e Matriz de Autorização (T04)', () => {
         const { workspaceId: ws, userId } = where.workspaceId_userId;
         if (ws !== workspaceId) return null;
 
-        if (userId === viewerActor.id) return { role: 'VIEWER' };
-        if (userId === memberActor.id) return { role: 'MEMBER' };
-        if (userId === adminActor.id) return { role: 'ADMIN' };
+        if (userId === viewerActor.id) return { role: 'VIEWER', status: 'ACTIVE' };
+        if (userId === memberActor.id) return { role: 'MEMBER', status: 'ACTIVE' };
+        if (userId === adminActor.id) return { role: 'ADMIN', status: 'ACTIVE' };
         // superAdminGlobalActor e nonMemberActor não possuem registro em workspace_members
         return null;
       }

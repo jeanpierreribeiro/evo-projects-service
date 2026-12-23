@@ -34,7 +34,7 @@ describe('T06 - Identidade de Serviço, Credenciais e Grants (E1.7)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    (prisma.workspaceMember.findUnique as any).mockResolvedValue({ role: 'ADMIN' });
+    (prisma.workspaceMember.findUnique as any).mockResolvedValue({ role: 'ADMIN', status: 'ACTIVE' });
     (prisma.workspace.findUnique as any).mockResolvedValue({ id: workspaceId, isArchived: false, deletedAt: null });
   });
 
@@ -132,7 +132,7 @@ describe('T06 - Identidade de Serviço, Credenciais e Grants (E1.7)', () => {
   });
 
   it('deve recusar criar principal para usuário sem ADMIN no workspace', async () => {
-    (prisma.workspaceMember.findUnique as any).mockResolvedValue({ role: 'MEMBER' });
+    (prisma.workspaceMember.findUnique as any).mockResolvedValue({ role: 'MEMBER', status: 'ACTIVE' });
     await expect(IntegrationService.createPrincipal(adminActor, { workspaceId, name: 'Bot' })).rejects.toThrow();
     expect(prisma.servicePrincipal.create).not.toHaveBeenCalled();
   });
@@ -141,7 +141,7 @@ describe('T06 - Identidade de Serviço, Credenciais e Grants (E1.7)', () => {
     (prisma.servicePrincipal.findUnique as any).mockResolvedValue({ id: principalId, ownerWorkspaceId: workspaceId, isActive: true });
     (prisma.workspace.findUnique as any).mockResolvedValue({ id: 'ws-dest', isArchived: false, deletedAt: null });
     (prisma.workspaceMember.findUnique as any).mockImplementation(({ where }: any) =>
-      where.workspaceId_userId.workspaceId === workspaceId ? { role: 'ADMIN' } : { role: 'MEMBER' }
+      where.workspaceId_userId.workspaceId === workspaceId ? { role: 'ADMIN', status: 'ACTIVE' } : { role: 'MEMBER', status: 'ACTIVE' }
     );
     await expect(IntegrationService.createGrant(adminActor, principalId, { workspaceId: 'ws-dest', tools: ['list_tasks'] })).rejects.toThrow();
     expect(prisma.integrationGrant.create).not.toHaveBeenCalled();

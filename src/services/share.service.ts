@@ -54,27 +54,7 @@ export class ShareService {
    */
   private static async getAuthorizedTaskForShare(actor: Actor, taskId: string, action = 'share_task') {
     const task = await AccessService.getAuthorizedTask(taskId, actor, action);
-    const workspace = await AccessService.getAuthorizedWorkspace(task.workspaceId, actor, action);
-
-    // Se for ator de serviço, exige permissão explícita canShare no grant
-    if (actor.type === 'service') {
-      const grant = await prisma.integrationGrant.findFirst({
-        where: {
-          principalId: actor.id,
-          workspaceId: task.workspaceId,
-          canShare: true,
-          revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-        },
-      });
-
-      if (!grant) {
-        throw new ForbiddenError(
-          'A credencial de serviço não possui grant com permissão canShare neste workspace.',
-          'SERVICE_GRANT_MISSING_CAN_SHARE'
-        );
-      }
-    }
+    const workspace = await AccessService.getAuthorizedWorkspace(task.workspaceId, actor, action, task.projectId);
 
     return { task, workspace };
   }

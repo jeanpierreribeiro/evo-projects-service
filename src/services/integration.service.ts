@@ -8,7 +8,7 @@ export class IntegrationService {
   private static readonly tools = new Set(['list_workspaces', 'list_projects', 'list_tasks', 'get_task', 'create_task', 'update_task', 'create_task_share', 'resolve_workspace']);
   private static async requireAdmin(actor: Actor, workspaceId: string) {
     const membership = await AccessService.getMembership(workspaceId, actor);
-    if (!membership || membership.role !== 'ADMIN') {
+    if (!membership || !membership.active || membership.role !== 'ADMIN') {
       throw new NotFoundError('Workspace não encontrado ou sem autorização para gerenciar integrações.');
     }
   }

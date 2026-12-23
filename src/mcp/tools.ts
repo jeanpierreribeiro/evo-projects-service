@@ -171,7 +171,7 @@ export function filterToolsForActor(tools: McpToolDefinition[], actor?: Actor): 
     const sActor = actor as ServiceActor;
     return tools.filter((tool) => {
       // 1. Se houver allowedTools explícito, restringe a ele
-      if (sActor.allowedTools && sActor.allowedTools.length > 0) {
+      if (sActor.allowedTools) {
         if (!sActor.allowedTools.includes(tool.name)) return false;
       }
 
@@ -201,23 +201,26 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
   }
 
   // Validação de escopo do ServicePrincipal (E4.3-b / E4.4-a)
+  // Para serviços, allowedTools/canShare/mode são resumos do catálogo. A
+  // autorização efetiva abaixo consulta grants contra o recurso da chamada.
   if (actor.type === 'service') {
-    const sActor = actor as ServiceActor;
-    if (sActor.allowedTools && sActor.allowedTools.length > 0 && !sActor.allowedTools.includes(name)) {
+    const grants = await AccessService.getServiceGrants(actor, name);
+    if (!grants.length) {
       throw new ForbiddenError(`Ferramenta MCP "${name}" não autorizada para este ServicePrincipal.`);
     }
-    if (name === 'create_task_share' && !sActor.canShare) {
+    if (name === 'create_task_share' && !grants.some((grant) => grant.canShare)) {
       throw new ForbiddenError('A credencial de serviço não possui grant com permissão canShare.');
     }
-    if (name === 'update_task' && sActor.mode === 'customer_agent') {
+    if (name === 'update_task' && grants.every((grant) => grant.mode === 'customer_agent')) {
       throw new ForbiddenError('Agentes de atendimento ao cliente não têm permissão para atualizar tarefas.');
     }
   }
 
   switch (name) {
     case 'resolve_workspace': {
+      const grants = actor.type === 'service' ? await AccessService.getServiceGrants(actor, 'resolve_workspace') : undefined;
       const allowedWorkspaceIds = actor.type === 'service'
-        ? (actor as ServiceActor).allowedWorkspaces || []
+        ? [...new Set((grants || []).map((g) => g.workspaceId))]
         : (await prisma.workspaceMember.findMany({
             where: { userId: actor.id, status: 'ACTIVE' },
             select: { workspaceId: true },
@@ -228,13 +231,23 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
         crmInboxId: args.crmInboxId,
         crmConversationId: args.crmConversationId,
       }, allowedWorkspaceIds);
+      if (actor.type === 'service' && result.destination?.projectId &&
+          !grants?.some((g) => g.workspaceId === result.destination!.workspaceId &&
+            (!g.projectId || g.projectId === result.destination!.projectId))) {
+        return { status: 'NOT_FOUND', reason: 'Nenhum vínculo ou rota ativa encontrada para os dados fornecidos do CRM.' };
+      }
+      if (actor.type === 'service' && result.status === 'AMBIGUOUS' && grants?.length &&
+          grants.every((grant) => Boolean(grant.projectId))) {
+        return { status: 'NOT_FOUND', reason: 'Nenhum vínculo ou rota ativa encontrada para os dados fornecidos do CRM.' };
+      }
       return result;
     }
 
     case 'list_workspaces': {
       if (actor.type === 'service') {
         const sActor = actor as ServiceActor;
-        const allowed = sActor.allowedWorkspaces || [];
+        const grants = await AccessService.getServiceGrants(sActor, 'list_workspaces');
+        const allowed = [...new Set(grants.map((grant) => grant.workspaceId))];
         const workspaces = await prisma.workspace.findMany({
           where: {
             id: { in: allowed },
@@ -263,13 +276,36 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
 
     case 'list_projects': {
       if (!args.workspaceId) throw new ValidationError('workspaceId é obrigatório.');
+      if (actor.type === 'service') {
+        const grants = await AccessService.getServiceGrants(actor, 'list_projects');
+        const applicable = grants.filter((grant) => grant.workspaceId === args.workspaceId);
+        if (!applicable.length) throw new NotFoundError('Workspace não encontrado ou fora do escopo autorizado.');
+        if (!applicable.some((grant) => !grant.projectId)) {
+          const projectIds = [...new Set(applicable.map((grant) => grant.projectId).filter((id): id is string => Boolean(id)))];
+          const projects = await Promise.all(projectIds.map(async (projectId) => {
+            try {
+              const item = await ProjectService.getProject(projectId, actor, args.workspaceId);
+              return args.includeArchived || !item.isArchived ? item : null;
+            } catch (error) {
+              if (error instanceof NotFoundError || error instanceof ForbiddenError) return null;
+              throw error;
+            }
+          }));
+          return { projects: projects.filter(Boolean) };
+        }
+      }
       const projects = await ProjectService.listByWorkspace(args.workspaceId, actor, args.includeArchived);
       return { projects };
     }
 
     case 'list_tasks': {
       // Modo atendimento a cliente: escopo estrito via TaskCrmLink (E4.2-b / E4.4-a)
-      if (actor.type === 'service' && (actor as ServiceActor).mode === 'customer_agent') {
+      const customerScopes = actor.type === 'service'
+        ? (await AccessService.getServiceGrants(actor, 'list_tasks')).filter((grant) => grant.mode === 'customer_agent')
+        : [];
+      const customerScopeApplies = !args.projectId || (actor.type === 'service' && customerScopes.some((grant) =>
+        !grant.projectId || grant.projectId === args.projectId));
+      if (actor.type === 'service' && customerScopeApplies && customerScopes.length > 0) {
         const sActor = actor as ServiceActor;
         const crmContext = sActor.crmContext;
         if (!crmContext?.crmInstanceId) {
@@ -280,6 +316,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           crmInstanceId: crmContext.crmInstanceId,
           crmContactId: crmContext.crmContactId,
           crmConversationId: crmContext.crmConversationId,
+          serviceScopes: customerScopes.map(({ workspaceId, projectId }) => ({ workspaceId, projectId })),
           cursor: args.cursor,
           limit: args.limit,
         });
@@ -305,7 +342,10 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       if (!args.taskId) throw new ValidationError('taskId é obrigatório.');
 
       // Modo atendimento a cliente: consulta restrita sem metadados internos (E4.2-b / E4.2-c)
-      if (actor.type === 'service' && (actor as ServiceActor).mode === 'customer_agent') {
+      const customerScopes = actor.type === 'service'
+        ? (await AccessService.getServiceGrants(actor, 'get_task')).filter((grant) => grant.mode === 'customer_agent')
+        : [];
+      if (actor.type === 'service' && customerScopes.length > 0) {
         const sActor = actor as ServiceActor;
         const crmContext = sActor.crmContext;
         if (!crmContext?.crmInstanceId) {
@@ -316,7 +356,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           crmInstanceId: crmContext.crmInstanceId,
           crmContactId: crmContext.crmContactId,
           crmConversationId: crmContext.crmConversationId,
-        });
+        }, customerScopes.map(({ workspaceId, projectId }) => ({ workspaceId, projectId })));
 
         return { task };
       }
@@ -330,7 +370,14 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       if (!args.projectId) throw new ValidationError('projectId é obrigatório.');
       if (!args.title?.trim()) throw new ValidationError('title é obrigatório.');
 
-      const customerAgent = actor.type === 'service' && (actor as ServiceActor).mode === 'customer_agent';
+      let customerAgent = false;
+      if (actor.type === 'service') {
+        const project = await AccessService.getAuthorizedProject(args.projectId, actor, 'create_task');
+        const grants = await AccessService.getServiceGrants(actor, 'create_task');
+        const applicable = grants.filter((grant) => grant.workspaceId === project.workspaceId &&
+          (!grant.projectId || grant.projectId === project.id));
+        customerAgent = applicable.length > 0 && applicable.every((grant) => grant.mode === 'customer_agent');
+      }
       const crmContext = customerAgent ? (actor as ServiceActor).crmContext : undefined;
       if (customerAgent && (!crmContext?.crmInstanceId?.trim() || !crmContext.crmContactId?.trim())) {
         throw new ValidationError('Contexto CRM com instância e contato é obrigatório para agente de atendimento.');

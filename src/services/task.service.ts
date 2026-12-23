@@ -266,6 +266,18 @@ export class TaskService {
   ) {
     const project = await AccessService.getAuthorizedProject(projectId, actor, 'create_task');
 
+    // Atendimento só pode criar com contexto CRM completo fornecido pelo
+    // transporte. Esta regra central cobre REST, MCP e dry-run (via caller).
+    if (actor.type === 'service') {
+      const grants = await AccessService.getServiceGrants(actor, 'create_task');
+      const applicable = grants.filter((grant) => grant.workspaceId === project.workspaceId &&
+        (!grant.projectId || grant.projectId === project.id));
+      if (applicable.length && applicable.every((grant) => grant.mode === 'customer_agent') &&
+          (!data.crmContext?.crmInstanceId?.trim() || !data.crmContext.crmContactId?.trim())) {
+        throw new ValidationError('Contexto CRM com instância e contato é obrigatório para agente de atendimento.');
+      }
+    }
+
     // Valida datas civis e consistência de intervalo (I4 / 3.2-a)
     const startDate = data.startDate ? parseCivilDate(data.startDate) : null;
     const dueDate = data.dueDate ? parseCivilDate(data.dueDate) : null;
@@ -1804,6 +1816,7 @@ export class TaskService {
     crmConversationId?: string | null;
     cursor?: string;
     limit?: number | string;
+    serviceScopes?: Array<{ workspaceId: string; projectId: string | null }>;
   }) {
     const { cursor, limit } = parsePaginationParams(input);
     const instanceId = input.crmInstanceId?.trim();
@@ -1820,11 +1833,18 @@ export class TaskService {
     if (contactId) orConditions.push({ crmContactId: contactId });
     if (conversationId) orConditions.push({ crmConversationId: conversationId });
 
+    const scopeFilter = input.serviceScopes ? {
+      OR: input.serviceScopes.map((scope) => ({
+        project: { workspaceId: scope.workspaceId, ...(scope.projectId ? { id: scope.projectId } : {}) },
+      })),
+    } : {};
+    if (input.serviceScopes && input.serviceScopes.length === 0) return buildCursorResponse([], limit);
     const links = await prisma.taskCrmLink.findMany({
       where: {
         crmInstanceId: instanceId,
         OR: orConditions,
         task: {
+          ...scopeFilter,
           deletedAt: null,
           isArchived: false,
           project: {
@@ -1876,7 +1896,8 @@ export class TaskService {
       crmInstanceId: string;
       crmContactId?: string | null;
       crmConversationId?: string | null;
-    }
+    },
+    serviceScopes?: Array<{ workspaceId: string; projectId: string | null }>
   ) {
     const instanceId = input.crmInstanceId?.trim();
     if (!instanceId) {
@@ -1892,12 +1913,20 @@ export class TaskService {
     if (contactId) orConditions.push({ crmContactId: contactId });
     if (conversationId) orConditions.push({ crmConversationId: conversationId });
 
+    if (serviceScopes && serviceScopes.length === 0) throw new NotFoundError('Tarefa não encontrada ou fora do escopo autorizado.');
+    const scopeFilter = serviceScopes ? {
+      OR: serviceScopes.map((scope) => ({
+        workspaceId: scope.workspaceId,
+        ...(scope.projectId ? { projectId: scope.projectId } : {}),
+      })),
+    } : {};
     const link = await prisma.taskCrmLink.findFirst({
       where: {
         taskId,
         crmInstanceId: instanceId,
         OR: orConditions,
         task: {
+          ...scopeFilter,
           deletedAt: null,
           isArchived: false,
           project: {
