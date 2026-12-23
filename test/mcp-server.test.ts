@@ -5,6 +5,7 @@ import prisma from '../src/db/prisma.js';
 import { IntegrationService } from '../src/services/integration.service.js';
 import { ProjectService } from '../src/services/project.service.js';
 import { TaskService } from '../src/services/task.service.js';
+import { executeMcpTool } from '../src/mcp/tools.js';
 import { UserActor } from '../src/types/auth.js';
 
 describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4.3 / E4.4)', () => {
@@ -304,6 +305,52 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       expect(result.expiresAt).toBeDefined();
     });
 
+    it('P4-8: create_task_share via MCP respeita PROJECTS_SHARING_ENABLED', async () => {
+      const task = await TaskService.createTask(project.id, { title: 'Share desabilitado' }, adminActor);
+      const before = await prisma.taskShare.count({ where: { taskId: task.id } });
+      config.projectsSharingEnabled = false;
+
+      const response = await app.inject({
+        method: 'POST', url: '/mcp',
+        headers: { authorization: `Bearer ${fullRawKey}`, origin: testOrigin },
+        payload: {
+          jsonrpc: '2.0', method: 'tools/call', id: 61,
+          params: { name: 'create_task_share', arguments: { taskId: task.id } },
+        },
+      });
+
+      expect(response.statusCode).toBe(403);
+      expect(response.json().error?.message).toContain('desabilitado');
+      expect(await prisma.taskShare.count({ where: { taskId: task.id } })).toBe(before);
+    });
+
+    it('P4-9: resolve_workspace não revela destino fora dos workspaces concedidos', async () => {
+      const otherProject = await prisma.project.findFirst({
+        where: { workspaceId: { not: workspace.id }, isArchived: false, deletedAt: null },
+      });
+      if (!otherProject) throw new Error('Teste requer projeto ativo em outro workspace.');
+      const conversationId = `resolve-outside-${Date.now()}`;
+      await prisma.conversationProjectContext.create({
+        data: {
+          crmInstanceId, crmConversationId: conversationId,
+          workspaceId: otherProject.workspaceId, projectId: otherProject.id, active: true,
+        },
+      });
+      const result = await executeMcpTool('resolve_workspace', { crmInstanceId, crmConversationId: conversationId }, {
+        type: 'service', id: fullPrincipal.id, name: fullPrincipal.name,
+        allowedWorkspaces: [workspace.id], allowedTools: ['resolve_workspace'],
+      });
+
+      expect(result.status).toBe('NOT_FOUND');
+      expect(JSON.stringify(result)).not.toContain(otherProject.workspaceId);
+      expect(JSON.stringify(result)).not.toContain(otherProject.name);
+
+      const unlinkedUserResult = await executeMcpTool('resolve_workspace', {
+        crmInstanceId, crmConversationId: conversationId,
+      }, { type: 'user', id: `unlinked-${Date.now()}` });
+      expect(unlinkedUserResult.status).toBe('NOT_FOUND');
+    });
+
     it('endpoints legados /mcp/tools e /mcp/call devem responder com cabeçalho X-Deprecated', async () => {
       const response = await app.inject({
         method: 'GET',
@@ -396,6 +443,43 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       // T20: DTO não contém comentários, responsáveis nem horas
       expect(result.tasks[0].assigneeId).toBeUndefined();
       expect(result.tasks[0].comments).toBeUndefined();
+    });
+
+    it('P4-10: customer_agent sem contexto CRM não cria tarefa, inclusive em dry-run', async () => {
+      const before = await prisma.task.count({ where: { projectId: project.id, title: 'Sem contexto CRM' } });
+      const actor = {
+        type: 'service' as const, id: customerAgentPrincipal.id, name: customerAgentPrincipal.name,
+        mode: 'customer_agent' as const, allowedWorkspaces: [workspace.id],
+        allowedTools: ['create_task'], canShare: true,
+      };
+
+      await expect(executeMcpTool('create_task', {
+        projectId: project.id, title: 'Sem contexto CRM',
+      }, actor)).rejects.toThrow(/Contexto CRM/);
+      await expect(executeMcpTool('create_task', {
+        projectId: project.id, title: 'Sem contexto CRM', dryRun: true,
+      }, actor)).rejects.toThrow(/Contexto CRM/);
+      expect(await prisma.task.count({ where: { projectId: project.id, title: 'Sem contexto CRM' } })).toBe(before);
+
+      await expect(executeMcpTool('create_task', {
+        projectId: project.id, title: 'Instância sem contato',
+      }, { ...actor, crmContext: { crmInstanceId } })).rejects.toThrow(/Contexto CRM/);
+    });
+
+    it('P4-10: customer_agent com contexto completo cria tarefa vinculada ao CRM', async () => {
+      const crmContactId = `customer-agent-contact-${Date.now()}`;
+      const crmConversationId = `customer-agent-conv-${Date.now()}`;
+      const result = await executeMcpTool('create_task', {
+        projectId: project.id, title: 'Com contexto CRM completo',
+      }, {
+        type: 'service', id: customerAgentPrincipal.id, name: customerAgentPrincipal.name,
+        mode: 'customer_agent', allowedWorkspaces: [workspace.id],
+        allowedTools: ['create_task'], canShare: true,
+        crmContext: { crmInstanceId, crmContactId, crmConversationId },
+      });
+      const createdTask = (result as { task: { id: string } }).task;
+      const crmLink = await prisma.taskCrmLink.findFirst({ where: { taskId: createdTask.id } });
+      expect(crmLink).toMatchObject({ crmInstanceId, crmContactId, crmConversationId });
     });
 
     it('customer_agent: create_task_share deve exigir entrega de link e PIN em mensagens separadas', async () => {

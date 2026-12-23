@@ -3,6 +3,7 @@ import prisma from '../src/db/prisma.js';
 import { resolveCrmContext } from '../src/crm/resolve.js';
 import { TaskService } from '../src/services/task.service.js';
 import { ProjectService } from '../src/services/project.service.js';
+import { CrmLinkService } from '../src/services/crm-link.service.js';
 import { UserActor } from '../src/types/auth.js';
 import { NotFoundError, ValidationError } from '../src/errors/app-error.js';
 
@@ -92,6 +93,90 @@ describe('T16 - Resolução Determinística de Contexto CRM e Escopo de Atendime
   });
 
   describe('4.2-a / T16: Algoritmo Determinístico de Resolução CRM', () => {
+    it('P4-5: não deve permitir que contexto de outro workspace seja sobrescrito', async () => {
+      const conversationId = `conv-tenant-${Date.now()}`;
+      await prisma.conversationProjectContext.create({
+        data: {
+          crmInstanceId,
+          crmConversationId: conversationId,
+          workspaceId: workspace2.id,
+          projectId: project2.id,
+          active: true,
+        },
+      });
+
+      await expect(
+        CrmLinkService.setConversationContext(
+          workspace1.id,
+          { projectId: project1.id, crmInstanceId, crmConversationId: conversationId },
+          adminActor
+        )
+      ).rejects.toThrow();
+
+      const result = await resolveCrmContext({ crmInstanceId, crmConversationId: conversationId });
+      expect(result.status).toBe('FOUND');
+      expect(result.destination?.workspaceId).toBe(workspace2.id);
+      expect(result.destination?.projectId).toBe(project2.id);
+    });
+
+    it('P4-5: duas criações concorrentes não movem contexto entre workspaces', async () => {
+      const conversationId = `conv-race-tenant-${Date.now()}`;
+      const otherAdmin = await prisma.workspaceMember.findFirst({
+        where: { workspaceId: workspace2.id, role: 'ADMIN', status: 'ACTIVE' },
+      });
+      if (!otherAdmin) throw new Error('Teste requer ADMIN ativo no segundo workspace.');
+      const otherActor: UserActor = {
+        type: 'user', id: otherAdmin.userId, role: 'ADMIN', tokenWorkspaceId: workspace2.id,
+      } as UserActor;
+      const results = await Promise.allSettled([
+        CrmLinkService.setConversationContext(workspace1.id, {
+          projectId: project1.id, crmInstanceId, crmConversationId: conversationId,
+        }, adminActor),
+        CrmLinkService.setConversationContext(workspace2.id, {
+          projectId: project2.id, crmInstanceId, crmConversationId: conversationId,
+        }, otherActor),
+      ]);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+      const context = await prisma.conversationProjectContext.findUniqueOrThrow({
+        where: { crmInstanceId_crmConversationId: { crmInstanceId, crmConversationId: conversationId } },
+      });
+      expect([workspace1.id, workspace2.id]).toContain(context.workspaceId);
+    });
+
+    it('P4-13: criação concorrente do mesmo vínculo retorna conflito em uma das chamadas', async () => {
+      const input = {
+        crmInstanceId,
+        crmContactId: `race-contact-${Date.now()}`,
+      };
+      const results = await Promise.allSettled([
+        CrmLinkService.createContactLink(workspace1.id, input, adminActor),
+        CrmLinkService.createContactLink(workspace1.id, input, adminActor),
+      ]);
+
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+      const linkCount = await prisma.workspaceContactLink.count({
+        where: { workspaceId: workspace1.id, ...input },
+      });
+      expect(linkCount).toBe(1);
+    });
+
+    it('P4-11: diagnóstico não expõe workspaces sem vínculo e segue a chave CRM e elegibilidade', async () => {
+      const contactId = `diagnostic-${Date.now()}`;
+      await prisma.workspaceContactLink.createMany({
+        data: [
+          { workspaceId: workspace1.id, crmInstanceId, crmContactId: contactId },
+          { workspaceId: workspace2.id, crmInstanceId, crmContactId: contactId },
+          { workspaceId: workspace1.id, crmInstanceId: `${crmInstanceId}-other`, crmContactId: contactId },
+        ],
+      });
+
+      const diagnostics = await CrmLinkService.getDiagnostics(workspace1.id, adminActor);
+      expect(JSON.stringify(diagnostics)).not.toContain(workspace2.id);
+      expect(diagnostics.contactAmbiguities).toHaveLength(0);
+    });
+
     it('deve retornar NOT_FOUND se crmInstanceId for ausente', async () => {
       const result = await resolveCrmContext({ crmInstanceId: '' });
       expect(result.status).toBe('NOT_FOUND');

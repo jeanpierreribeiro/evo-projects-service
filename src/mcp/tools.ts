@@ -3,6 +3,7 @@ import { Priority } from '@prisma/client';
 import { ProjectService } from '../services/project.service.js';
 import { TaskService } from '../services/task.service.js';
 import { ShareService } from '../services/share.service.js';
+import { config } from '../config/env.js';
 import { IdempotencyService } from '../services/idempotency.service.js';
 import { AccessService } from '../services/access.service.js';
 import { resolveCrmContext } from '../crm/resolve.js';
@@ -215,12 +216,18 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
 
   switch (name) {
     case 'resolve_workspace': {
+      const allowedWorkspaceIds = actor.type === 'service'
+        ? (actor as ServiceActor).allowedWorkspaces || []
+        : (await prisma.workspaceMember.findMany({
+            where: { userId: actor.id, status: 'ACTIVE' },
+            select: { workspaceId: true },
+          })).map((membership) => membership.workspaceId);
       const result = await resolveCrmContext({
         crmInstanceId: args.crmInstanceId,
         crmContactId: args.crmContactId,
         crmInboxId: args.crmInboxId,
         crmConversationId: args.crmConversationId,
-      });
+      }, allowedWorkspaceIds);
       return result;
     }
 
@@ -323,13 +330,16 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       if (!args.projectId) throw new ValidationError('projectId é obrigatório.');
       if (!args.title?.trim()) throw new ValidationError('title é obrigatório.');
 
+      const customerAgent = actor.type === 'service' && (actor as ServiceActor).mode === 'customer_agent';
+      const crmContext = customerAgent ? (actor as ServiceActor).crmContext : undefined;
+      if (customerAgent && (!crmContext?.crmInstanceId?.trim() || !crmContext.crmContactId?.trim())) {
+        throw new ValidationError('Contexto CRM com instância e contato é obrigatório para agente de atendimento.');
+      }
+
       if (args.dryRun) {
         await AccessService.getAuthorizedProject(args.projectId, actor, 'create_task');
         return { dryRun: true, valid: true };
       }
-
-      const sActor = actor.type === 'service' ? (actor as ServiceActor) : null;
-      const crmContext = sActor?.mode === 'customer_agent' ? sActor.crmContext : undefined;
 
       const taskData = {
         title: args.title.trim(),
@@ -396,6 +406,12 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
 
     case 'create_task_share': {
       if (!args.taskId) throw new ValidationError('taskId é obrigatório.');
+      if (!config.projectsSharingEnabled) {
+        throw new ForbiddenError(
+          'O recurso de compartilhamento público está desabilitado nesta instância (PROJECTS_SHARING_ENABLED=false).',
+          'FEATURE_DISABLED'
+        );
+      }
 
       const share = await ShareService.createShare(actor, args.taskId, {
         expiresInDays: args.expiresInDays,
