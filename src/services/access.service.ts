@@ -49,6 +49,13 @@ export class AccessService {
     );
     return grant ? { allowed: true, role: 'MEMBER' } : { allowed: false, reason: 'SERVICE_GRANT_NOT_APPLICABLE' };
   }
+
+  static async getServiceGrants(actor: Extract<Actor, { type: 'service' }>, tool: string) {
+    return prisma.integrationGrant.findMany({
+      where: { principalId: actor.id, principal: { is: { ownerWorkspaceId: { not: null } } }, tools: { has: tool }, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      select: { id: true, workspaceId: true, projectId: true, mode: true, canShare: true },
+    });
+  }
   /**
    * Obtém a associação ativa de um ator com um workspace.
    * Não aplica bypass por super_admin (Seção 3.5).
@@ -67,13 +74,11 @@ export class AccessService {
             userId: actor.id,
           },
         },
-        select: {
-          role: true,
-        },
+        select: { role: true, status: true },
       });
 
       if (!member) return null;
-      return { role: member.role as WorkspaceRoleType, active: true };
+      return { role: member.role as WorkspaceRoleType, active: member.status === 'ACTIVE' };
     }
 
     // Para service principals, a decisão final é sempre feita contra um grant
@@ -259,7 +264,8 @@ export class AccessService {
   static async getAuthorizedWorkspace(
     workspaceId: string,
     actor: Actor,
-    action = 'read_workspace'
+    action = 'read_workspace',
+    projectId?: string
   ) {
     const workspace = await prisma.workspace.findUnique({
       where: { id: workspaceId },
@@ -280,6 +286,7 @@ export class AccessService {
 
     await this.assertCan(actor, action, {
       workspaceId: workspace.id,
+      projectId,
       isWorkspaceArchived: workspace.isArchived,
     });
     return workspace;

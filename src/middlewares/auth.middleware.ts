@@ -38,12 +38,10 @@ export async function authMiddleware(request: FastifyRequest, reply: FastifyRepl
 
     const { principal, grants } = authResult;
     const allowedWorkspaces = grants.map((g) => g.workspaceId);
-    // Este campo é legado para MCP: use a interseção até o runtime consultar
-    // diretamente o grant aplicável ao workspace/projeto da operação.
-    const allowedTools = grants.length
-      ? (grants[0].tools || []).filter((tool) => grants.every((grant) => (grant.tools || []).includes(tool)))
-      : [];
-    const canShare = grants.length > 0 && grants.every((g) => g.canShare);
+    // O catálogo anuncia a união; cada chamada consulta o grant aplicável ao
+    // recurso completo. Não derive autorização efetiva deste resumo.
+    const allowedTools = [...new Set(grants.flatMap((g) => g.tools || []))];
+    const canShare = grants.some((g) => g.canShare);
 
     const crmInstanceHeader = request.headers['x-crm-instance-id'];
     const crmContactHeader = request.headers['x-crm-contact-id'];
@@ -56,9 +54,9 @@ export async function authMiddleware(request: FastifyRequest, reply: FastifyRepl
     const initiatedByHeader = request.headers['x-initiated-by-user-id'];
     const initiatedByUserId = typeof initiatedByHeader === 'string' ? initiatedByHeader.trim() : undefined;
 
-    const effectiveMode = grants.some((grant) => grant.mode === 'customer_agent')
+    const effectiveMode = grants.length === 1 && grants[0].mode === 'customer_agent'
       ? 'customer_agent'
-      : grants.some((grant) => grant.mode === 'operator_assist') ? 'operator_assist' : 'autonomous';
+      : grants.length === 1 && grants[0].mode === 'operator_assist' ? 'operator_assist' : 'autonomous';
 
     request.actor = {
       type: 'service',
