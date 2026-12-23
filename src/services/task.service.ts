@@ -73,9 +73,10 @@ export class TaskService {
       cursor?: string;
       limit?: number | string;
       includeArchived?: boolean;
-    }
+    },
+    authorizationAction = 'read_project'
   ) {
-    const project = await AccessService.getAuthorizedProject(projectId, actor, 'read_project');
+    const project = await AccessService.getAuthorizedProject(projectId, actor, authorizationAction);
     const { cursor, limit } = parsePaginationParams(filters);
 
     const where: any = {
@@ -483,8 +484,8 @@ export class TaskService {
     }
   }
 
-  static async getTask(id: string, actor: Actor) {
-    const authorized = await AccessService.getAuthorizedTask(id, actor, 'read_task');
+  static async getTask(id: string, actor: Actor, authorizationAction = 'read_task') {
+    const authorized = await AccessService.getAuthorizedTask(id, actor, authorizationAction);
 
     const task = await prisma.task.findUnique({
       where: { id: authorized.id },

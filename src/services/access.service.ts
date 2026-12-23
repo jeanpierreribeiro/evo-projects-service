@@ -26,6 +26,7 @@ export interface AccessDecision {
  */
 export class AccessService {
   private static readonly serviceToolByAction: Record<string, string[]> = {
+    mcp_list_projects: ['list_projects'], mcp_list_tasks: ['list_tasks'], mcp_get_task: ['get_task'],
     read_workspace: ['list_workspaces'], read_project: ['list_projects', 'list_tasks'], read_column: ['list_tasks'],
     read_task: ['get_task', 'list_tasks'], read_label: ['list_projects', 'list_tasks'], read_operational_history: ['get_task'],
     read_internal_comments: ['get_task'], read_dashboard: ['list_workspaces'],
@@ -45,7 +46,7 @@ export class AccessService {
       tool.some((name) => (item.tools || []).includes(name)) &&
       (!context.fieldIds?.length || context.fieldIds.every((fieldId) => (item.allowedFields || []).includes(fieldId))) &&
       (action !== 'share_task' && action !== 'manage_share' || item.canShare) &&
-      (item.mode !== 'customer_agent' || ['read_workspace', 'read_project', 'read_column', 'read_task', 'read_operational_history', 'read_internal_comments', 'read_dashboard', 'share_task', 'create_task'].includes(action))
+      (item.mode !== 'customer_agent' || ['mcp_list_projects', 'mcp_list_tasks', 'mcp_get_task', 'read_workspace', 'read_project', 'read_column', 'read_task', 'read_operational_history', 'read_internal_comments', 'read_dashboard', 'share_task', 'create_task'].includes(action))
     );
     return grant ? { allowed: true, role: 'MEMBER' } : { allowed: false, reason: 'SERVICE_GRANT_NOT_APPLICABLE' };
   }

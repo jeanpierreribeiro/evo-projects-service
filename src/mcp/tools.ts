@@ -20,6 +20,13 @@ export interface McpToolDefinition {
   };
 }
 
+function grantsForProject<T extends { workspaceId: string; projectId: string | null }>(
+  grants: T[], project: { id: string; workspaceId: string }
+): T[] {
+  return grants.filter((grant) => grant.workspaceId === project.workspaceId &&
+    (!grant.projectId || grant.projectId === project.id));
+}
+
 export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'list_workspaces',
@@ -282,7 +289,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           const projectIds = [...new Set(applicable.map((grant) => grant.projectId).filter((id): id is string => Boolean(id)))];
           const projects = await Promise.all(projectIds.map(async (projectId) => {
             try {
-              const item = await ProjectService.getProject(projectId, actor, args.workspaceId);
+              const item = await ProjectService.getProject(projectId, actor, args.workspaceId, 'mcp_list_projects');
               return args.includeArchived || !item.isArchived ? item : null;
             } catch (error) {
               if (error instanceof NotFoundError || error instanceof ForbiddenError) return null;
@@ -292,21 +299,29 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           return { projects: projects.filter(Boolean) };
         }
       }
-      const projects = await ProjectService.listByWorkspace(args.workspaceId, actor, args.includeArchived);
+      const projects = await ProjectService.listByWorkspace(
+        args.workspaceId, actor, args.includeArchived, {},
+        actor.type === 'service' ? 'mcp_list_projects' : 'read_project',
+      );
       return { projects };
     }
 
     case 'list_tasks': {
       const serviceGrants = actor.type === 'service' ? await AccessService.getServiceGrants(actor, 'list_tasks') : [];
-      const requestedProject = args.projectId && actor.type === 'service'
-        ? await AccessService.getAuthorizedProject(args.projectId, actor, 'read_project')
-        : undefined;
-      const applicableGrants = requestedProject
-        ? serviceGrants.filter((grant) => grant.workspaceId === requestedProject.workspaceId &&
-            (!grant.projectId || grant.projectId === requestedProject.id))
-        : serviceGrants;
+      let applicableGrants = serviceGrants;
+      if (args.projectId && actor.type === 'service') {
+        const requestedProject = await prisma.project.findFirst({
+          where: { id: args.projectId, deletedAt: null },
+          select: { id: true, workspaceId: true },
+        });
+        if (!requestedProject) throw new NotFoundError('Projeto não encontrado ou fora do escopo autorizado.');
+        applicableGrants = grantsForProject(serviceGrants, requestedProject);
+        if (!applicableGrants.length) throw new NotFoundError('Projeto não encontrado ou fora do escopo autorizado.');
+      }
       const customerScopes = applicableGrants.filter((grant) => grant.mode === 'customer_agent');
-      const hasInternalGrant = applicableGrants.some((grant) => grant.mode !== 'customer_agent');
+      // Sem projectId, o endpoint CRM só combina grants de atendimento. Um
+      // grant interno em outro recurso não deve bloquear nem ampliar a consulta.
+      const hasInternalGrant = Boolean(args.projectId) && applicableGrants.some((grant) => grant.mode !== 'customer_agent');
       if (actor.type === 'service' && !hasInternalGrant && customerScopes.length > 0) {
         const sActor = actor as ServiceActor;
         const crmContext = sActor.crmContext;
@@ -337,7 +352,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
         priority: args.priority as Priority,
         cursor: args.cursor,
         limit: args.limit,
-      });
+      }, actor.type === 'service' ? 'mcp_list_tasks' : 'read_project');
       return { tasks: result.data, pagination: result.pagination };
     }
 
@@ -345,13 +360,18 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       if (!args.taskId) throw new ValidationError('taskId é obrigatório.');
 
       // Modo atendimento a cliente: consulta restrita sem metadados internos (E4.2-b / E4.2-c)
-      const applicableTask = actor.type === 'service'
-        ? await AccessService.getAuthorizedTask(args.taskId, actor, 'read_task')
-        : undefined;
-      const applicableGrants = applicableTask && actor.type === 'service'
-        ? (await AccessService.getServiceGrants(actor, 'get_task')).filter((grant) =>
-            grant.workspaceId === applicableTask.workspaceId && (!grant.projectId || grant.projectId === applicableTask.projectId))
-        : [];
+      let applicableGrants: Awaited<ReturnType<typeof AccessService.getServiceGrants>> = [];
+      if (actor.type === 'service') {
+        const applicableTask = await prisma.task.findFirst({
+          where: { id: args.taskId, deletedAt: null },
+          select: { project: { select: { id: true, workspaceId: true } } },
+        });
+        if (!applicableTask) throw new NotFoundError(`Tarefa ${args.taskId} não encontrada.`);
+        applicableGrants = grantsForProject(
+          await AccessService.getServiceGrants(actor, 'get_task'), applicableTask.project,
+        );
+        if (!applicableGrants.length) throw new NotFoundError(`Tarefa ${args.taskId} não encontrada.`);
+      }
       const applicableCustomerScopes = applicableGrants.filter((grant) => grant.mode === 'customer_agent');
       const hasInternalGrant = applicableGrants.some((grant) => grant.mode !== 'customer_agent');
       if (actor.type === 'service' && !hasInternalGrant && applicableCustomerScopes.length > 0) {
@@ -370,7 +390,8 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
         return { task };
       }
 
-      const task = await TaskService.getTask(args.taskId, actor);
+      const task = await TaskService.getTask(args.taskId, actor,
+        actor.type === 'service' ? 'mcp_get_task' : 'read_task');
       if (!task) throw new NotFoundError(`Tarefa ${args.taskId} não encontrada.`);
       return { task };
     }

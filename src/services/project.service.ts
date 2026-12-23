@@ -24,11 +24,12 @@ export class ProjectService {
     workspaceId: string,
     actor: Actor,
     includeArchived = false,
-    paginationQuery: { cursor?: string; limit?: string | number } = {}
+    paginationQuery: { cursor?: string; limit?: string | number } = {},
+    authorizationAction = 'read_project'
   ) {
     // Workspace excluído logicamente não tem projetos: a rota responde 404.
     await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
-    await AccessService.assertCan(actor, 'read_project', { workspaceId });
+    await AccessService.assertCan(actor, authorizationAction, { workspaceId });
     const { cursor, limit } = parsePaginationParams(paginationQuery);
 
     const projects = await prisma.project.findMany({
@@ -193,8 +194,8 @@ export class ProjectService {
     return project;
   }
 
-  static async getProject(id: string, actor: Actor, expectedWorkspaceId?: string) {
-    const project = await AccessService.getAuthorizedProject(id, actor, 'read_project', expectedWorkspaceId);
+  static async getProject(id: string, actor: Actor, expectedWorkspaceId?: string, authorizationAction = 'read_project') {
+    const project = await AccessService.getAuthorizedProject(id, actor, authorizationAction, expectedWorkspaceId);
     const columns = await prisma.column.findMany({
       where: { projectId: project.id },
       orderBy: { position: 'asc' },
