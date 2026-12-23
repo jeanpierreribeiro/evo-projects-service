@@ -12,17 +12,25 @@ const createShareSchema = z.object({
   showDescription: z.boolean().optional(),
   showSubtasks: z.boolean().optional(),
   showResources: z.boolean().optional(),
+  showAttachments: z.boolean().optional(),
+  showCustomFields: z.boolean().optional(),
   selectedResourceIds: z.array(z.string()).optional(),
-});
+  selectedAttachmentIds: z.array(z.string()).optional(),
+  selectedCustomFieldIds: z.array(z.string()).optional(),
+}).strict();
 
 const patchShareSchema = z.object({
   expiresInDays: z.number().int().min(1).max(365).optional(),
   showDescription: z.boolean().optional(),
   showSubtasks: z.boolean().optional(),
   showResources: z.boolean().optional(),
+  showAttachments: z.boolean().optional(),
+  showCustomFields: z.boolean().optional(),
   selectedResourceIds: z.array(z.string()).optional(),
+  selectedAttachmentIds: z.array(z.string()).optional(),
+  selectedCustomFieldIds: z.array(z.string()).optional(),
   expectedVersion: z.number().int().optional(),
-});
+}).strict();
 
 export async function shareRoutes(fastify: FastifyInstance) {
   // Middleware de autorização prévia
@@ -81,18 +89,29 @@ export async function shareRoutes(fastify: FastifyInstance) {
       }
 
       const idempotencyHeader = request.headers['idempotency-key'] as string | undefined;
-      const task = await AccessService.getAuthorizedTask(request.params.taskId, request.actor!, 'read_task');
+      const task = await AccessService.getAuthorizedTask(request.params.taskId, request.actor!, 'share_task');
+      if (!idempotencyHeader?.trim()) {
+        const share = await ShareService.createShare(request.actor!, request.params.taskId, parsed.data);
+        return reply.status(201).send(share);
+      }
       const scopeKey = IdempotencyService.buildScopeKey(
         request.actor!.id,
         task.workspaceId,
         'create_share',
-        idempotencyHeader || `${request.params.taskId}:share_create`
+        idempotencyHeader.trim()
       );
 
-      const result = await IdempotencyService.runIdempotent(scopeKey, parsed.data, async () => {
-        const share = await ShareService.createShare(request.actor!, request.params.taskId, parsed.data);
-        return { statusCode: 201, result: share };
-      });
+      const result = await IdempotencyService.runIdempotent(
+        scopeKey,
+        { ...parsed.data, taskId: request.params.taskId },
+        async (tx) => {
+          const share = await ShareService.createShare(
+            request.actor!, request.params.taskId, parsed.data, tx
+          );
+          return { statusCode: 201, result: share };
+        },
+        { redact: ({ pin, url, ...response }) => response }
+      );
 
       return reply.status(result.statusCode).send(result.result);
     }

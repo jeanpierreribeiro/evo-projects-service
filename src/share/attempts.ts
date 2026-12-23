@@ -62,25 +62,33 @@ export class RateLimiterService {
       const keyIpGlobal = `rl:ip_global:${ip}`;
       const keyShareGlobal = `rl:share_global:${shareTokenHash}`;
 
-      const [attemptsShareIp, attemptsIpGlobal, attemptsShareGlobal, ttlShareIp] = await Promise.all([
+      const [attemptsShareIp, attemptsIpGlobal, attemptsShareGlobal, ttlShareIp, ttlIpGlobal, ttlShareGlobal] = await Promise.all([
         redis.get(keyShareIp),
         redis.get(keyIpGlobal),
         redis.get(keyShareGlobal),
         redis.ttl(keyShareIp),
+        redis.ttl(keyIpGlobal),
+        redis.ttl(keyShareGlobal),
       ]);
 
       const countShareIp = parseInt(attemptsShareIp || '0', 10);
       const countIpGlobal = parseInt(attemptsIpGlobal || '0', 10);
       const countShareGlobal = parseInt(attemptsShareGlobal || '0', 10);
 
-      const effectiveTtl = ttlShareIp > 0 ? ttlShareIp : this.WINDOW_SECONDS;
+      const ttlOrFallback = (ttl: number) => ttl > 0 ? ttl : this.WINDOW_SECONDS;
+      const blockedTtls = [
+        ...(countShareIp >= this.MAX_ATTEMPTS_SHARE_IP ? [ttlOrFallback(ttlShareIp)] : []),
+        ...(countIpGlobal >= this.MAX_ATTEMPTS_IP_GLOBAL ? [ttlOrFallback(ttlIpGlobal)] : []),
+        ...(countShareGlobal >= this.MAX_ATTEMPTS_SHARE_GLOBAL ? [ttlOrFallback(ttlShareGlobal)] : []),
+      ];
+      const retryAfterSeconds = Math.max(...blockedTtls);
 
       // 1. Bloqueio por IP naquele share específico (5 tentativas / 15 min)
       if (countShareIp >= this.MAX_ATTEMPTS_SHARE_IP) {
         return {
           allowed: false,
           remainingAttempts: 0,
-          retryAfterSeconds: effectiveTtl,
+          retryAfterSeconds,
           reason: 'SHARE_IP_LIMIT',
         };
       }
@@ -90,7 +98,7 @@ export class RateLimiterService {
         return {
           allowed: false,
           remainingAttempts: 0,
-          retryAfterSeconds: effectiveTtl,
+          retryAfterSeconds,
           reason: 'IP_GLOBAL_LIMIT',
         };
       }
@@ -100,7 +108,7 @@ export class RateLimiterService {
         return {
           allowed: false,
           remainingAttempts: 0,
-          retryAfterSeconds: effectiveTtl,
+          retryAfterSeconds,
           reason: 'SHARE_GLOBAL_THROTTLED',
         };
       }
