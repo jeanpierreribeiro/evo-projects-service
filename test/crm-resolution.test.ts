@@ -24,7 +24,7 @@ describe('T16 - Resolução Determinística de Contexto CRM e Escopo de Atendime
       },
       include: {
         members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { where: { isArchived: false, deletedAt: null } },
+        projects: { where: { isArchived: false, deletedAt: null }, orderBy: { createdAt: 'asc' } },
       },
     });
 
@@ -58,7 +58,7 @@ describe('T16 - Resolução Determinística de Contexto CRM e Escopo de Atendime
         deletedAt: null,
       },
       include: {
-        projects: { where: { isArchived: false, deletedAt: null } },
+        projects: { where: { isArchived: false, deletedAt: null }, orderBy: { createdAt: 'asc' } },
       },
     });
 

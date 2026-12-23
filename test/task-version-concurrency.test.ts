@@ -32,7 +32,7 @@ describe('T11 & E3.1 - Versionamento Otimista, Atualização Parcial e Paginaç�
       },
       include: {
         members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { include: { columns: true } },
+        projects: { where: { isArchived: false, deletedAt: null, columns: { some: {} } }, orderBy: { createdAt: 'asc' }, include: { columns: true } },
       },
     });
 

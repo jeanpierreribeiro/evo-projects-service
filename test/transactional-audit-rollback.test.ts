@@ -19,7 +19,7 @@ describe('E3.5-c / T11 - Auditoria Transacional e Rollback Automático', () => {
       },
       include: {
         members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { include: { columns: true } },
+        projects: { where: { isArchived: false, deletedAt: null, columns: { some: {} } }, orderBy: { createdAt: 'asc' }, include: { columns: true } },
       },
     });
 

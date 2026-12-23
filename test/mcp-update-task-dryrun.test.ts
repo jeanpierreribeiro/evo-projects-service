@@ -54,7 +54,7 @@ describe('PJ16 - update_task com dryRun no MCP responde sem 403', () => {
       },
       include: {
         members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { where: { isArchived: false, deletedAt: null } },
+        projects: { where: { isArchived: false, deletedAt: null }, orderBy: { createdAt: 'asc' } },
       },
     });
 
