@@ -43,10 +43,13 @@ describe('E3.7 & T10 - Anexos, Validação de Bytes, Markdown Seguro, Armazename
   let memberUserId: string;
   let adminActor: Actor;
   let memberActor: Actor;
+  let viewerActor: Actor;
   let adminJwt: string;
+  let viewerJwt: string;
 
   beforeEach(async () => {
     config.projectsSharingEnabled = true;
+    config.projectsUploadsEnabled = true;
 
     // Busca workspace seed
     const ws = await prisma.workspace.findUnique({
@@ -125,6 +128,14 @@ describe('E3.7 & T10 - Anexos, Validação de Bytes, Markdown Seguro, Armazename
     });
     memberUserId = member.userId;
 
+    const viewer = await prisma.workspaceMember.upsert({
+      where: { workspaceId_userId: { workspaceId: ws.id, userId: 'test-viewer-attachment-user-id' } },
+      create: { workspaceId: ws.id, userId: 'test-viewer-attachment-user-id', email: 'viewer-att@jpros.local',
+        name: 'Visualizador Anexo', role: 'VIEWER', status: 'ACTIVE' },
+      update: { role: 'VIEWER', status: 'ACTIVE' },
+    });
+    viewerActor = { type: 'user', id: viewer.userId, email: viewer.email, name: viewer.name };
+
     adminActor = {
       type: 'user',
       id: adminUserId,
@@ -145,6 +156,7 @@ describe('E3.7 & T10 - Anexos, Validação de Bytes, Markdown Seguro, Armazename
       name: admin.name,
       role: 'ADMIN',
     });
+    viewerJwt = await createTestJwt({ sub: viewer.userId, email: viewer.email, name: viewer.name, role: 'VIEWER' });
 
     // Mock do AuthClient para validar o adminJwt
     vi.mocked(AuthClient.validateToken).mockResolvedValue({
@@ -628,6 +640,101 @@ Texto normal com **negrito** e [link seguro](https://example.com).
       expect(json.data.workspaceId).toBe(testWorkspaceId);
       expect(json.data.usageBytes).toBeGreaterThanOrEqual(0);
       expect(json.data.quotaBytes).toBe(LIMITS.ATTACHMENT_MAX_WORKSPACE_BYTES);
+    });
+
+    it('bloqueia upload quando PROJECTS_UPLOADS_ENABLED está desligada', async () => {
+      config.projectsUploadsEnabled = false;
+      const before = await prisma.attachment.count({ where: { taskId: testTaskId } });
+      const res = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${testTaskId}/attachments`,
+        headers: { authorization: `Bearer ${adminJwt}` }, payload: 'invalid multipart body' });
+      expect(res.statusCode).toBe(403);
+      expect(JSON.parse(res.body).code).toBe('FEATURE_DISABLED');
+      expect(await prisma.attachment.count({ where: { taskId: testTaskId } })).toBe(before);
+    });
+
+    it('oculta a cota de workspace sem vínculo', async () => {
+      const res = await app.inject({ method: 'GET',
+        url: '/api/v1/projects/workspaces/workspace-sem-vinculo/attachments/storage-usage',
+        headers: { authorization: `Bearer ${adminJwt}` } });
+      expect(res.statusCode).toBe(404);
+    });
+
+    it('preserva a seleção de anexos e as flags no contrato de prévia', async () => {
+      const res = await app.inject({ method: 'POST',
+        url: `/api/v1/projects/tasks/${testTaskId}/shares/preview`,
+        headers: { authorization: `Bearer ${adminJwt}` },
+        payload: { showAttachments: true, selectedAttachmentIds: [uploadedAttId], showCustomFields: false,
+          selectedCustomFieldIds: [] } });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      expect(body.attachments?.map((a: any) => a.id)).toContain(uploadedAttId);
+      expect(body.customFields).toBeUndefined();
+
+      const created = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${testTaskId}/shares`,
+        headers: { authorization: `Bearer ${adminJwt}` },
+        payload: { showAttachments: true, selectedAttachmentIds: [uploadedAttId] } });
+      expect(created.statusCode).toBe(201);
+      const shareId = JSON.parse(created.body).shareId;
+      expect(await prisma.taskShareAttachment.count({ where: { shareId, attachmentId: uploadedAttId } })).toBe(1);
+
+      const patched = await app.inject({ method: 'PATCH', url: `/api/v1/projects/shares/${shareId}`,
+        headers: { authorization: `Bearer ${adminJwt}` },
+        payload: { showAttachments: false, selectedAttachmentIds: [], showCustomFields: false, selectedCustomFieldIds: [] } });
+      expect(patched.statusCode).toBe(200);
+      expect(await prisma.taskShareAttachment.count({ where: { shareId } })).toBe(0);
+      const share = await prisma.taskShare.findUnique({ where: { id: shareId } });
+      expect(share?.showAttachments).toBe(false);
+      expect(share?.showCustomFields).toBe(false);
+    });
+
+    it('não permite a VIEWER emitir share', async () => {
+      vi.mocked(AuthClient.validateToken).mockResolvedValueOnce({
+        valid: true, user: { id: viewerActor.id, email: (viewerActor as any).email, name: viewerActor.name, role: 'VIEWER' },
+      } as any);
+      const res = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${testTaskId}/shares`,
+        headers: { authorization: `Bearer ${viewerJwt}` }, payload: { expiresInDays: 7 } });
+      expect(res.statusCode).toBe(403);
+    });
+
+    it('limita MEMBER a gerenciar os próprios shares', async () => {
+      const created = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${testTaskId}/shares`,
+        headers: { authorization: `Bearer ${adminJwt}` }, payload: {} });
+      const shareId = JSON.parse(created.body).shareId;
+      vi.mocked(AuthClient.validateToken).mockResolvedValueOnce({
+        valid: true, user: { id: memberActor.id, email: (memberActor as any).email, name: memberActor.name, role: 'MEMBER' },
+      } as any);
+      const res = await app.inject({ method: 'POST', url: `/api/v1/projects/shares/${shareId}/revoke`,
+        headers: { authorization: `Bearer ${await createTestJwt({ sub: memberActor.id, email: (memberActor as any).email,
+          name: memberActor.name, role: 'MEMBER' })}` } });
+      expect(res.statusCode).toBe(403);
+    });
+
+    it('emissão sem chave cria link novo e idempotência explícita não persiste segredos', async () => {
+      const url = `/api/v1/projects/tasks/${testTaskId}/shares`;
+      const first = await app.inject({ method: 'POST', url, headers: { authorization: `Bearer ${adminJwt}` }, payload: {} });
+      const second = await app.inject({ method: 'POST', url, headers: { authorization: `Bearer ${adminJwt}` }, payload: {} });
+      expect(first.statusCode).toBe(201);
+      expect(second.statusCode).toBe(201);
+      expect(JSON.parse(first.body).shareId).not.toBe(JSON.parse(second.body).shareId);
+
+      const key = `redact-${Date.now()}`;
+      const keyed = await app.inject({ method: 'POST', url,
+        headers: { authorization: `Bearer ${adminJwt}`, 'idempotency-key': key }, payload: {} });
+      const repeated = await app.inject({ method: 'POST', url,
+        headers: { authorization: `Bearer ${adminJwt}`, 'idempotency-key': key }, payload: {} });
+      expect(JSON.parse(keyed.body).pin).toBeDefined();
+      expect(JSON.parse(repeated.body).pin).toBeUndefined();
+      expect(JSON.parse(repeated.body).url).toBeUndefined();
+      const record = await prisma.idempotencyRecord.findFirst({ where: { scopeKey: { contains: key } } });
+      expect(JSON.stringify(record?.responseJson)).not.toContain(JSON.parse(keyed.body).pin);
+      expect(JSON.stringify(record?.responseJson)).not.toContain(JSON.parse(keyed.body).url);
+    });
+
+    it('impede MEMBER de excluir anexo criado por outro membro e mantém arquivo', async () => {
+      const before = await prisma.attachment.findUnique({ where: { id: uploadedAttId } });
+      await expect(AttachmentService.deleteAttachment(uploadedAttId, memberActor)).rejects.toThrow(ForbiddenError);
+      expect(await prisma.attachment.findUnique({ where: { id: uploadedAttId } })).not.toBeNull();
+      expect(await getStorageProvider().exists(before!.storageKey)).toBe(true);
     });
   });
 });

@@ -1,8 +1,10 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { AttachmentService } from '../services/attachment.service.js';
 import { authMiddleware } from '../middlewares/auth.middleware.js';
-import { ValidationError } from '../errors/app-error.js';
+import { AppError, ForbiddenError, ValidationError } from '../errors/app-error.js';
 import { LIMITS } from '../config/limits.js';
+import { config } from '../config/env.js';
+import { AccessService } from '../services/access.service.js';
 
 export async function attachmentsRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', authMiddleware);
@@ -11,6 +13,11 @@ export async function attachmentsRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/tasks/:taskId/attachments',
     {
+      onRequest: async () => {
+        if (!config.projectsUploadsEnabled) {
+          throw new ForbiddenError('O envio de anexos está desabilitado nesta instância.', 'FEATURE_DISABLED');
+        }
+      },
       config: {
         policy: {
           action: 'create_resource',
@@ -30,12 +37,20 @@ export async function attachmentsRoutes(fastify: FastifyInstance) {
         throw new ValidationError('Requisição deve ser multipart/form-data.');
       }
 
-      const fileData = await request.file();
-      if (!fileData) {
-        throw new ValidationError('Nenhum arquivo enviado no formulário.');
+      let fileData;
+      let buffer: Buffer;
+      try {
+        fileData = await request.file();
+        if (!fileData) {
+          throw new ValidationError('Nenhum arquivo enviado no formulário.');
+        }
+        buffer = await fileData.toBuffer();
+      } catch (error) {
+        if ((error as any)?.code === 'FST_REQ_FILE_TOO_LARGE' || (error as any)?.statusCode === 413) {
+          throw new AppError(413, 'FILE_TOO_LARGE', 'O arquivo excede o limite multipart de 25 MiB.');
+        }
+        throw error;
       }
-
-      const buffer = await fileData.toBuffer();
       const commentId = (fileData.fields.commentId as any)?.value;
 
       const attachment = await AttachmentService.uploadAttachment({
@@ -143,6 +158,8 @@ export async function attachmentsRoutes(fastify: FastifyInstance) {
     },
     async (request: FastifyRequest<{ Params: { workspaceId: string } }>) => {
       const { workspaceId } = request.params;
+
+      await AccessService.getAuthorizedWorkspace(workspaceId, request.actor!, 'read_workspace');
 
       const usageBytes = await AttachmentService.getWorkspaceStorageUsage(workspaceId);
       const quotaBytes = LIMITS.ATTACHMENT_MAX_WORKSPACE_BYTES;
