@@ -23,6 +23,19 @@ import { wouldCreateBlockCycle } from '../utils/cycles.js';
 import { fireTaskColumnChange, fireTaskEvent } from '../ritmo/task-events.js';
 import { notifyHelperCardEntered, CardEnteredTriggerPayload } from './helpers-trigger.service.js';
 
+function normalizeTaskTags(tags: string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawTag of tags) {
+    const trimmed = rawTag.trim();
+    const key = trimmed.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
 function buildHelperCardTrigger(
   task: {
     id: string;
@@ -304,6 +317,8 @@ export class TaskService {
       columnId = firstCol.id;
     }
 
+    const normalizedTags = data.tags ? normalizeTaskTags(data.tags) : [];
+
     // Executa em transação para alocação atômica de taskNumber sequencial por projeto (E3.3-c / T12)
     const task = await prisma.$transaction(async (tx) => {
       // 1. Incrementa atomicamente o contador do projeto
@@ -344,17 +359,15 @@ export class TaskService {
           startDate,
           dueDate,
           estimatedMinutes,
-          tags: data.tags || [],
+          tags: normalizedTags,
           version: 1,
         },
       });
 
       // 4. Sincroniza etiquetas (Label e TaskLabel - E3.3-a)
-      if (data.tags && data.tags.length > 0) {
-        for (const rawTag of data.tags) {
-          const trimmed = rawTag.trim();
+      if (normalizedTags.length > 0) {
+        for (const trimmed of normalizedTags) {
           const normalizedName = trimmed.toLowerCase();
-          if (!normalizedName) continue;
 
           let label = await tx.label.findUnique({
             where: {
@@ -597,7 +610,8 @@ export class TaskService {
       updateData.estimatedMinutes = data.estimatedHours !== null ? Math.round(data.estimatedHours * 60) : null;
     }
 
-    if (data.tags !== undefined) updateData.tags = data.tags;
+    const normalizedTags = data.tags !== undefined ? normalizeTaskTags(data.tags) : undefined;
+    if (normalizedTags !== undefined) updateData.tags = normalizedTags;
     if (data.isArchived !== undefined) updateData.isArchived = data.isArchived;
 
     const whereClause: any = { id: existing.id };
@@ -621,15 +635,13 @@ export class TaskService {
         });
 
         // Sincroniza etiquetas (Label e TaskLabel) se tags forem fornecidas
-        if (data.tags !== undefined) {
+        if (normalizedTags !== undefined) {
           await tx.taskLabel.deleteMany({
             where: { taskId: existing.id },
           });
 
-          for (const rawTag of data.tags) {
-            const trimmed = rawTag.trim();
+          for (const trimmed of normalizedTags) {
             const normalizedName = trimmed.toLowerCase();
-            if (!normalizedName) continue;
 
             let label = await tx.label.findUnique({
               where: {
@@ -1064,14 +1076,13 @@ export class TaskService {
   static async addSubtask(taskId: string, title: string, actor: Actor) {
     const task = await AccessService.getAuthorizedTask(taskId, actor, 'create_subtask');
 
-    const last = await prisma.subtask.findFirst({
-      where: { taskId: task.id },
-      orderBy: { position: 'desc' },
-      select: { position: true },
-    });
-    const position = last ? last.position + 1 : 0;
-
-    const subtask = await prisma.$transaction(async (tx) => {
+    const subtask = await withProjectLock(task.projectId, async (tx) => {
+      const last = await tx.subtask.findFirst({
+        where: { taskId: task.id },
+        orderBy: { position: 'desc' },
+        select: { position: true },
+      });
+      const position = last ? last.position + 1 : 0;
       const created = await tx.subtask.create({ data: {
         taskId: task.id,
         title,
@@ -1090,28 +1101,27 @@ export class TaskService {
   static async updateSubtask(id: string, data: { title?: string; completed?: boolean; position?: number }, actor: Actor) {
     const subtask = await prisma.subtask.findUnique({
       where: { id },
-      include: { task: { select: { id: true, workspaceId: true, projectId: true } } },
     });
     if (!subtask) throw new NotFoundError('Subtarefa não encontrada.');
 
-    await AccessService.assertCan(actor, 'edit_subtask', { workspaceId: subtask.task.workspaceId });
+    const task = await AccessService.getAuthorizedTask(subtask.taskId, actor, 'edit_subtask');
 
     const updated = await prisma.$transaction(async (tx) => {
       const changed = await tx.subtask.update({ where: { id }, data });
-      await tx.task.update({ where: { id: subtask.task.id }, data: { version: { increment: 1 } } });
+      await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
       if (data.title !== undefined && data.title !== subtask.title) {
-        await ActivityService.log({ workspaceId: subtask.task.workspaceId, projectId: subtask.task.projectId,
-          taskId: subtask.task.id, actor, action: 'subtask.updated',
+        await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId,
+          taskId: task.id, actor, action: 'subtask.updated',
           details: { subtaskId: id, title: changed.title, previousTitle: subtask.title } }, tx);
       }
       if (data.completed !== undefined && data.completed !== subtask.completed) {
-        await ActivityService.log({ workspaceId: subtask.task.workspaceId, projectId: subtask.task.projectId,
-          taskId: subtask.task.id, actor, action: data.completed ? 'subtask.completed' : 'subtask.reopened',
+        await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId,
+          taskId: task.id, actor, action: data.completed ? 'subtask.completed' : 'subtask.reopened',
           details: { subtaskId: id, title: changed.title } }, tx);
       }
       return changed;
     });
-    await ShareService.touchPublicContent(subtask.task.id);
+    await ShareService.touchPublicContent(task.id);
 
     return updated;
   }
@@ -1119,20 +1129,19 @@ export class TaskService {
   static async deleteSubtask(id: string, actor: Actor) {
     const subtask = await prisma.subtask.findUnique({
       where: { id },
-      include: { task: { select: { id: true, workspaceId: true, projectId: true } } },
     });
     if (!subtask) throw new NotFoundError('Subtarefa não encontrada.');
 
-    await AccessService.assertCan(actor, 'delete_subtask', { workspaceId: subtask.task.workspaceId });
+    const task = await AccessService.getAuthorizedTask(subtask.taskId, actor, 'delete_subtask');
 
     const deleted = await prisma.$transaction(async (tx) => {
       const removed = await tx.subtask.delete({ where: { id } });
-      await tx.task.update({ where: { id: subtask.task.id }, data: { version: { increment: 1 } } });
-      await ActivityService.log({ workspaceId: subtask.task.workspaceId, projectId: subtask.task.projectId, taskId: subtask.task.id, actor,
+      await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor,
         action: 'subtask.deleted', details: { subtaskId: id, title: removed.title } }, tx);
       return removed;
     });
-    await ShareService.touchPublicContent(subtask.task.id);
+    await ShareService.touchPublicContent(task.id);
 
     return deleted;
   }
@@ -1265,7 +1274,8 @@ export class TaskService {
     });
     if (!relation) throw new NotFoundError('Relação não encontrada.');
 
-    await AccessService.assertCan(actor, 'delete_relation', { workspaceId: relation.task.workspaceId });
+    await AccessService.getAuthorizedTask(relation.taskId, actor, 'delete_relation');
+    await AccessService.getAuthorizedTask(relation.relatedTaskId, actor, 'delete_relation');
 
     const deleted = await withProjectLock(relation.task.projectId, async (tx) => {
       const del = await tx.taskRelation.delete({
@@ -1324,7 +1334,7 @@ export class TaskService {
     });
     if (!resource) throw new NotFoundError('Recurso não encontrado.');
 
-    await AccessService.assertCan(actor, 'delete_resource', { workspaceId: resource.task.workspaceId });
+    await AccessService.getAuthorizedTask(resource.taskId, actor, 'delete_resource');
 
     const deleted = await prisma.taskResource.delete({
       where: { id },
@@ -1390,9 +1400,11 @@ export class TaskService {
     });
     if (!entry) throw new NotFoundError('Apontamento de tempo não encontrado.');
 
+    const task = await AccessService.getAuthorizedTask(entry.task.id, actor, 'edit_task');
+
     // Autoria: MEMBER só pode editar os próprios registros; ADMIN pode editar todos (Seção 3.3)
     await AccessService.assertCan(actor, 'edit_time_entry', {
-      workspaceId: entry.task.workspaceId,
+      workspaceId: task.workspaceId,
       authorId: entry.userId,
     });
 
@@ -1442,9 +1454,11 @@ export class TaskService {
     });
     if (!entry) throw new NotFoundError('Apontamento de tempo não encontrado.');
 
+    const task = await AccessService.getAuthorizedTask(entry.task.id, actor, 'edit_task');
+
     // Autoria: MEMBER só pode excluir os próprios registros; ADMIN pode excluir todos (Seção 3.3)
     await AccessService.assertCan(actor, 'delete_time_entry', {
-      workspaceId: entry.task.workspaceId,
+      workspaceId: task.workspaceId,
       authorId: entry.userId,
     });
 
@@ -1597,9 +1611,11 @@ export class TaskService {
       throw new NotFoundError('Comentário não encontrado.');
     }
 
+    const task = await AccessService.getAuthorizedTask(comment.task.id, actor, 'edit_task');
+
     // Autoria: MEMBER só pode editar os próprios comentários; ADMIN pode editar todos (Seção 3.3)
     await AccessService.assertCan(actor, 'edit_comment', {
-      workspaceId: comment.task.workspaceId,
+      workspaceId: task.workspaceId,
       authorId: comment.userId,
     });
 
@@ -1680,9 +1696,11 @@ export class TaskService {
     });
     if (!comment) throw new NotFoundError('Comentário não encontrado.');
 
+    const task = await AccessService.getAuthorizedTask(comment.task.id, actor, 'edit_task');
+
     // Autoria: MEMBER só pode excluir os próprios comentários; ADMIN pode excluir todos (Seção 3.3)
     await AccessService.assertCan(actor, 'delete_comment', {
-      workspaceId: comment.task.workspaceId,
+      workspaceId: task.workspaceId,
       authorId: comment.userId,
     });
 

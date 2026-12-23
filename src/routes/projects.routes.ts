@@ -13,13 +13,13 @@ const createProjectSchema = z
     description: z.string().max(50000).optional(),
     color: z.string().optional(),
     icon: z.string().optional(),
-    backlogColumnId: z.string().optional(),
   })
   .strict();
 
 const updateProjectSchema = createProjectSchema
   .partial()
   .extend({
+    backlogColumnId: z.string().optional(),
     isArchived: z.boolean().optional(),
   })
   .strict();

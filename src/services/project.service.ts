@@ -107,6 +107,12 @@ export class ProjectService {
     await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'create_project', { workspaceId });
 
+    if (data.backlogColumnId !== undefined) {
+      throw new ValidationError(
+        'Não é permitido informar backlogColumnId na criação do projeto; a coluna Backlog é definida automaticamente.'
+      );
+    }
+
     let slug = slugify(data.name);
     let count = 1;
     while (await prisma.project.findUnique({ where: { workspaceId_slug: { workspaceId, slug } } })) {
@@ -162,14 +168,14 @@ export class ProjectService {
       },
     });
 
-    // Configura backlogColumnId padrão se não fornecido
+    // Configura a coluna Backlog criada automaticamente
     const backlogCol = project.columns.find((c) => c.name === 'Backlog') || project.columns[0];
-    if (backlogCol && !project.backlogColumnId) {
+    if (backlogCol) {
       await prisma.project.update({
         where: { id: project.id },
-        data: { backlogColumnId: data.backlogColumnId || backlogCol.id },
+        data: { backlogColumnId: backlogCol.id },
       });
-      (project as any).backlogColumnId = data.backlogColumnId || backlogCol.id;
+      (project as any).backlogColumnId = backlogCol.id;
     }
 
     await ActivityService.log({
