@@ -107,6 +107,15 @@ describe('preferências pessoais do projeto', () => {
     expect(put.statusCode).toBeGreaterThanOrEqual(400);
   });
 
+  it('N6: aceita null por HTTP e remove a configuração de backlog', async () => {
+    await prisma.project.update({ where: { id: projectId }, data: { backlogColumnId: columnId } });
+    const response = await app.inject({ method: 'PATCH', url: `/api/v1/projects/projects/${projectId}`,
+      headers: headers('admin'), payload: { backlogColumnId: null } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.backlogColumnId).toBeNull();
+    expect((await prisma.project.findUnique({ where: { id: projectId }, select: { backlogColumnId: true } }))?.backlogColumnId).toBeNull();
+  });
+
   it('remove preferências via cascade ao excluir fisicamente o projeto', async () => {
     await prisma.projectUserPreference.upsert({
       where: { projectId_userId: { projectId, userId: people.admin.id } },

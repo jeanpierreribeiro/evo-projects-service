@@ -19,7 +19,7 @@ const createProjectSchema = z
 const updateProjectSchema = createProjectSchema
   .partial()
   .extend({
-    backlogColumnId: z.string().optional(),
+    backlogColumnId: z.string().nullable().optional(),
     isArchived: z.boolean().optional(),
   })
   .strict();

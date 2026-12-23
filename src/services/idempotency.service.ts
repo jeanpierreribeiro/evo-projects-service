@@ -7,6 +7,10 @@ import type { Prisma } from '@prisma/client';
 export interface IdempotencyOptions<T> {
   /** Transforma apenas o resultado persistido; a primeira resposta mantém o valor completo. */
   redact?: (response: T) => unknown;
+  /** Corpo usado por versões antigas que não incluíam o alvo no hash. */
+  legacyRequestBody?: unknown;
+  /** Confirma o alvo consultando dados confiáveis antes de aceitar um replay legado. */
+  validateLegacyReplay?: (response: T) => Promise<boolean>;
 }
 
 /**
@@ -44,6 +48,16 @@ export class IdempotencyService {
       .createHash('sha256')
       .update(JSON.stringify(requestBody || {}))
       .digest('hex');
+    const legacyRequestHash = options.legacyRequestBody === undefined ? undefined : crypto
+      .createHash('sha256')
+      .update(JSON.stringify(options.legacyRequestBody || {}))
+      .digest('hex');
+
+    const matches = async (record: { requestHash: string; responseJson: unknown }) => {
+      if (record.requestHash === requestHash) return true;
+      if (!legacyRequestHash || record.requestHash !== legacyRequestHash || !options.validateLegacyReplay) return false;
+      return options.validateLegacyReplay(record.responseJson as T);
+    };
 
     // 1. Verificação rápida prévia fora de transação
     const quickCheck = await prisma.idempotencyRecord.findUnique({
@@ -51,7 +65,7 @@ export class IdempotencyService {
     });
 
     if (quickCheck && quickCheck.expiresAt > new Date()) {
-      if (quickCheck.requestHash !== requestHash) {
+      if (!(await matches(quickCheck))) {
         throw new ConflictError(
           'A mesma Idempotency-Key foi enviada anteriormente com um corpo de requisição diferente.',
           'IDEMPOTENCY_PAYLOAD_MISMATCH'
@@ -81,7 +95,7 @@ export class IdempotencyService {
       });
 
       if (existingInTx && existingInTx.expiresAt > new Date()) {
-        if (existingInTx.requestHash !== requestHash) {
+        if (!(await matches(existingInTx))) {
           throw new ConflictError(
             'A mesma Idempotency-Key foi enviada anteriormente com um corpo de requisição diferente.',
             'IDEMPOTENCY_PAYLOAD_MISMATCH'

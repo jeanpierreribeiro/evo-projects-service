@@ -1814,6 +1814,7 @@ export class TaskService {
     crmInstanceId: string;
     crmContactId?: string | null;
     crmConversationId?: string | null;
+    projectId?: string;
     cursor?: string;
     limit?: number | string;
     serviceScopes?: Array<{ workspaceId: string; projectId: string | null }>;
@@ -1844,6 +1845,7 @@ export class TaskService {
         crmInstanceId: instanceId,
         OR: orConditions,
         task: {
+          ...(input.projectId ? { projectId: input.projectId } : {}),
           ...scopeFilter,
           deletedAt: null,
           isArchived: false,

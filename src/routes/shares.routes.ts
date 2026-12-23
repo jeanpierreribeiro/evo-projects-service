@@ -6,6 +6,7 @@ import { IdempotencyService } from '../services/idempotency.service.js';
 import { authMiddleware } from '../middlewares/auth.middleware.js';
 import { config } from '../config/env.js';
 import { ForbiddenError, ValidationError } from '../errors/app-error.js';
+import prisma from '../db/prisma.js';
 
 const createShareSchema = z.object({
   expiresInDays: z.number().int().min(1).max(365).optional(),
@@ -110,7 +111,18 @@ export async function shareRoutes(fastify: FastifyInstance) {
           );
           return { statusCode: 201, result: share };
         },
-        { redact: ({ pin, url, ...response }) => response }
+        {
+          redact: ({ pin, url, ...response }) => response,
+          legacyRequestBody: parsed.data,
+          validateLegacyReplay: async (response) => {
+            const shareId = (response as { shareId?: string } | null)?.shareId;
+            if (!shareId) return false;
+            const storedShare = await prisma.taskShare.findFirst({
+              where: { id: shareId, taskId: request.params.taskId }, select: { id: true },
+            });
+            return Boolean(storedShare);
+          },
+        }
       );
 
       return reply.status(result.statusCode).send(result.result);

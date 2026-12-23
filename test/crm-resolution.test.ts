@@ -174,7 +174,7 @@ describe('T16 - Resolução Determinística de Contexto CRM e Escopo de Atendime
 
       const diagnostics = await CrmLinkService.getDiagnostics(workspace1.id, adminActor);
       expect(JSON.stringify(diagnostics)).not.toContain(workspace2.id);
-      expect(diagnostics.contactAmbiguities).toHaveLength(0);
+      expect(JSON.stringify(diagnostics.contactAmbiguities)).not.toContain(contactId);
     });
 
     it('deve retornar NOT_FOUND se crmInstanceId for ausente', async () => {

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import crypto from 'node:crypto';
 import { buildApp } from '../src/app.js';
 import { config } from '../src/config/env.js';
 import prisma from '../src/db/prisma.js';
@@ -523,6 +524,52 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       expect(result.tasks.map((task: any) => task.taskId)).not.toContain(foreignTask.id);
     });
 
+    it('grant interno em A mantém list_tasks/get_task internos mesmo com atendimento em B', async () => {
+      const mixedCrmInstanceId = `crm-n2-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const otherWorkspace = await prisma.workspace.create({ data: {
+        name: `MCP mixed mode ${Date.now()}`, slug: `mcp-mixed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      } });
+      await prisma.workspaceMember.create({ data: {
+        workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-admin@test.local',
+        name: 'MCP Admin', role: 'ADMIN', status: 'ACTIVE',
+      } });
+      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `Projeto atendimento ${Date.now()}` }, adminActor);
+      const internalTask = await TaskService.createTask(project.id, { title: `Interna A ${Date.now()}` }, adminActor);
+      const customerContact = `contact-b-${Date.now()}`;
+      const customerTask = await TaskService.createTask(otherProject.id, {
+        title: `Atendimento B ${Date.now()}`, crmContext: { crmInstanceId: mixedCrmInstanceId, crmContactId: customerContact },
+      }, adminActor);
+      for (const internalMode of ['internal', 'autonomous'] as const) {
+        const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Mixed ${internalMode} ${Date.now()}` });
+        const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
+        await IntegrationService.createGrant(adminActor, principal.id, {
+          workspaceId: workspace.id, tools: ['list_tasks', 'get_task'], mode: internalMode,
+        });
+        await IntegrationService.createGrant(adminActor, principal.id, {
+          workspaceId: otherWorkspace.id, tools: ['list_tasks', 'get_task'], mode: 'customer_agent',
+        });
+        const headers = { authorization: `Bearer ${credential.secretKey}`, origin: testOrigin };
+        const get = await app.inject({ method: 'POST', url: '/mcp', headers,
+          payload: { jsonrpc: '2.0', method: 'tools/call', id: 87,
+            params: { name: 'get_task', arguments: { taskId: internalTask.id } } } });
+        expect(get.statusCode).toBe(200);
+        expect(JSON.parse(get.json().result.content[0].text).task.id).toBe(internalTask.id);
+        const list = await app.inject({ method: 'POST', url: '/mcp', headers,
+          payload: { jsonrpc: '2.0', method: 'tools/call', id: 88,
+            params: { name: 'list_tasks', arguments: { projectId: project.id } } } });
+        expect(list.statusCode).toBe(200);
+        const listed = JSON.parse(list.json().result.content[0].text).tasks.map((task: any) => task.taskId ?? task.id);
+        expect(listed).toContain(internalTask.id);
+        expect(listed).not.toContain(customerTask.id);
+        const customerList = await app.inject({ method: 'POST', url: '/mcp',
+          headers: { ...headers, 'x-crm-instance-id': mixedCrmInstanceId, 'x-crm-contact-id': customerContact },
+          payload: { jsonrpc: '2.0', method: 'tools/call', id: 92,
+            params: { name: 'list_tasks', arguments: { projectId: otherProject.id } } } });
+        expect(customerList.statusCode).toBe(200);
+        expect(JSON.parse(customerList.json().result.content[0].text).tasks.map((task: any) => task.taskId)).toContain(customerTask.id);
+      }
+    });
+
     it('customer_agent não cria via REST sem contexto CRM confiável', async () => {
       const response = await app.inject({
         method: 'POST', url: `/api/v1/projects/projects/${project.id}/tasks`,
@@ -567,6 +614,30 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
         headers: { authorization: `Bearer ${credential.secretKey}` }, payload: {},
       });
       expect(rest.statusCode).toBe(201);
+    });
+
+    it('N4: share legado com hash sem taskId reproduz o resultado redigido só para a tarefa original', async () => {
+      const task = await TaskService.createTask(project.id, { title: `Share legado ${Date.now()}` }, adminActor);
+      const otherTask = await TaskService.createTask(project.id, { title: `Share alvo distinto ${Date.now()}` }, adminActor);
+      const idempotencyKey = `legacy-share-${Date.now()}`;
+      const scopeKey = `${fullPrincipal.id}:${workspace.id}:create_share:${idempotencyKey}`;
+      const first = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${task.id}/shares`,
+        headers: { authorization: `Bearer ${fullRawKey}`, 'idempotency-key': idempotencyKey }, payload: {} });
+      expect(first.statusCode).toBe(201);
+      const created = first.json();
+      await prisma.idempotencyRecord.update({ where: { scopeKey }, data: {
+        requestHash: crypto.createHash('sha256').update(JSON.stringify({})).digest('hex'),
+        responseJson: { shareId: created.shareId, taskId: task.id, expiresAt: created.expiresAt },
+      } });
+      const replay = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${task.id}/shares`,
+        headers: { authorization: `Bearer ${fullRawKey}`, 'idempotency-key': idempotencyKey }, payload: {} });
+      expect(replay.statusCode).toBe(201);
+      expect(replay.json().shareId).toBe(created.shareId);
+      expect(replay.json().pin).toBeUndefined();
+      expect(replay.json().url).toBeUndefined();
+      const wrongTarget = await app.inject({ method: 'POST', url: `/api/v1/projects/tasks/${otherTask.id}/shares`,
+        headers: { authorization: `Bearer ${fullRawKey}`, 'idempotency-key': idempotencyKey }, payload: {} });
+      expect(wrongTarget.statusCode).toBe(409);
     });
 
     it('grants com ferramentas e workspaces distintos não se combinam e respeitam a ordem', async () => {
@@ -626,6 +697,66 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       }
     });
 
+    it('N3: resolução filtra vínculos de workspace por grant aplicável antes de medir ambiguidade', async () => {
+      const n3CrmInstanceId = `crm-n3-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const otherWorkspace = await prisma.workspace.create({ data: {
+        name: `CRM candidates ${Date.now()}`, slug: `crm-candidates-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      } });
+      await prisma.workspaceMember.create({ data: {
+        workspaceId: otherWorkspace.id, userId: adminActor.id, email: 'mcp-admin@test.local',
+        name: 'MCP Admin', role: 'ADMIN', status: 'ACTIVE',
+      } });
+      const otherProject = await ProjectService.createProject(otherWorkspace.id, { name: `CRM project grant ${Date.now()}` }, adminActor);
+      const projectConversation = `crm-project-conversation-${Date.now()}`;
+      await prisma.conversationProjectContext.create({ data: {
+        crmInstanceId: n3CrmInstanceId, crmConversationId: projectConversation, workspaceId: otherWorkspace.id,
+        projectId: otherProject.id, active: true,
+      } });
+      const contact = `ambiguous-contact-${Date.now()}`;
+      await prisma.workspaceContactLink.createMany({ data: [
+        { workspaceId: workspace.id, crmInstanceId: n3CrmInstanceId, crmContactId: contact },
+        { workspaceId: otherWorkspace.id, crmInstanceId: n3CrmInstanceId, crmContactId: contact },
+      ] });
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `CRM scoped resolve ${Date.now()}` });
+      const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
+      await IntegrationService.createGrant(adminActor, principal.id, {
+        workspaceId: workspace.id, tools: ['resolve_workspace'], mode: 'autonomous',
+      });
+      await IntegrationService.createGrant(adminActor, principal.id, {
+        workspaceId: otherWorkspace.id, projectId: otherProject.id, tools: ['resolve_workspace'], mode: 'customer_agent',
+      });
+      const response = await app.inject({ method: 'POST', url: '/mcp',
+        headers: { authorization: `Bearer ${credential.secretKey}`, origin: testOrigin },
+        payload: { jsonrpc: '2.0', method: 'tools/call', id: 90,
+          params: { name: 'resolve_workspace', arguments: { crmInstanceId: n3CrmInstanceId, crmContactId: contact } } } });
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.json().result.content[0].text)).toMatchObject({
+        status: 'FOUND', destination: { workspaceId: workspace.id },
+      });
+
+      for (const grant of [
+        { workspaceId: otherWorkspace.id, projectId: otherProject.id },
+        { workspaceId: workspace.id },
+      ]) {
+        const isolatedPrincipal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `CRM isolated ${Date.now()}` });
+        const isolatedCredential = await IntegrationService.issueCredential(adminActor, isolatedPrincipal.id, 7);
+        await IntegrationService.createGrant(adminActor, isolatedPrincipal.id, {
+          ...grant, tools: ['resolve_workspace'], mode: 'autonomous',
+        });
+        const conversationId = grant.projectId ? projectConversation : undefined;
+        const isolated = await app.inject({ method: 'POST', url: '/mcp',
+          headers: { authorization: `Bearer ${isolatedCredential.secretKey}`, origin: testOrigin },
+          payload: { jsonrpc: '2.0', method: 'tools/call', id: 91,
+            params: { name: 'resolve_workspace', arguments: conversationId
+              ? { crmInstanceId: n3CrmInstanceId, crmConversationId: conversationId }
+              : { crmInstanceId: n3CrmInstanceId, crmContactId: contact } } } });
+        expect(isolated.statusCode).toBe(200);
+        const resolution = JSON.parse(isolated.json().result.content[0].text);
+        expect(resolution.status).toBe('FOUND');
+        expect(resolution.destination.workspaceId).toBe(grant.workspaceId);
+      }
+    });
+
     it('customer_agent: create_task_share deve exigir entrega de link e PIN em mensagens separadas', async () => {
       const contactA = `wa-contact-share-${Date.now()}`;
       const task = await TaskService.createTask(
@@ -661,6 +792,25 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
       const json = response.json();
       const result = JSON.parse(json.result.content[0].text);
       expect(result.pin).toMatch(/^\d{6}$/);
+      expect(result.deliveryPolicy).toContain('mensagens separadas');
+    });
+
+    it('N7: instrução de entrega usa o grant customer_agent aplicável à tarefa', async () => {
+      const task = await TaskService.createTask(project.id, { title: `Share mixed ${Date.now()}` }, adminActor);
+      const principal = await IntegrationService.createPrincipal(adminActor, { workspaceId: workspace.id, name: `Share mixed ${Date.now()}` });
+      const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
+      await IntegrationService.createGrant(adminActor, principal.id, {
+        workspaceId: workspace.id, projectId: project.id, tools: ['create_task_share'], canShare: true, mode: 'customer_agent',
+      });
+      await IntegrationService.createGrant(adminActor, principal.id, {
+        workspaceId: workspace.id, tools: ['list_workspaces'], mode: 'autonomous',
+      });
+      const response = await app.inject({ method: 'POST', url: '/mcp',
+        headers: { authorization: `Bearer ${credential.secretKey}`, origin: testOrigin },
+        payload: { jsonrpc: '2.0', method: 'tools/call', id: 89,
+          params: { name: 'create_task_share', arguments: { taskId: task.id } } } });
+      expect(response.statusCode).toBe(200);
+      const result = JSON.parse(response.json().result.content[0].text);
       expect(result.deliveryPolicy).toContain('mensagens separadas');
     });
 

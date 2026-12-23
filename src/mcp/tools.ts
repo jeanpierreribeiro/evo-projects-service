@@ -230,14 +230,12 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
         crmContactId: args.crmContactId,
         crmInboxId: args.crmInboxId,
         crmConversationId: args.crmConversationId,
-      }, allowedWorkspaceIds);
+      }, allowedWorkspaceIds, actor.type === 'service'
+        ? grants?.map(({ workspaceId, projectId }) => ({ workspaceId, projectId }))
+        : undefined);
       if (actor.type === 'service' && result.destination?.projectId &&
           !grants?.some((g) => g.workspaceId === result.destination!.workspaceId &&
             (!g.projectId || g.projectId === result.destination!.projectId))) {
-        return { status: 'NOT_FOUND', reason: 'Nenhum vínculo ou rota ativa encontrada para os dados fornecidos do CRM.' };
-      }
-      if (actor.type === 'service' && result.status === 'AMBIGUOUS' && grants?.length &&
-          grants.every((grant) => Boolean(grant.projectId))) {
         return { status: 'NOT_FOUND', reason: 'Nenhum vínculo ou rota ativa encontrada para os dados fornecidos do CRM.' };
       }
       return result;
@@ -299,13 +297,17 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
     }
 
     case 'list_tasks': {
-      // Modo atendimento a cliente: escopo estrito via TaskCrmLink (E4.2-b / E4.4-a)
-      const customerScopes = actor.type === 'service'
-        ? (await AccessService.getServiceGrants(actor, 'list_tasks')).filter((grant) => grant.mode === 'customer_agent')
-        : [];
-      const customerScopeApplies = !args.projectId || (actor.type === 'service' && customerScopes.some((grant) =>
-        !grant.projectId || grant.projectId === args.projectId));
-      if (actor.type === 'service' && customerScopeApplies && customerScopes.length > 0) {
+      const serviceGrants = actor.type === 'service' ? await AccessService.getServiceGrants(actor, 'list_tasks') : [];
+      const requestedProject = args.projectId && actor.type === 'service'
+        ? await AccessService.getAuthorizedProject(args.projectId, actor, 'read_project')
+        : undefined;
+      const applicableGrants = requestedProject
+        ? serviceGrants.filter((grant) => grant.workspaceId === requestedProject.workspaceId &&
+            (!grant.projectId || grant.projectId === requestedProject.id))
+        : serviceGrants;
+      const customerScopes = applicableGrants.filter((grant) => grant.mode === 'customer_agent');
+      const hasInternalGrant = applicableGrants.some((grant) => grant.mode !== 'customer_agent');
+      if (actor.type === 'service' && !hasInternalGrant && customerScopes.length > 0) {
         const sActor = actor as ServiceActor;
         const crmContext = sActor.crmContext;
         if (!crmContext?.crmInstanceId) {
@@ -317,6 +319,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           crmContactId: crmContext.crmContactId,
           crmConversationId: crmContext.crmConversationId,
           serviceScopes: customerScopes.map(({ workspaceId, projectId }) => ({ workspaceId, projectId })),
+          projectId: args.projectId,
           cursor: args.cursor,
           limit: args.limit,
         });
@@ -342,10 +345,16 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       if (!args.taskId) throw new ValidationError('taskId é obrigatório.');
 
       // Modo atendimento a cliente: consulta restrita sem metadados internos (E4.2-b / E4.2-c)
-      const customerScopes = actor.type === 'service'
-        ? (await AccessService.getServiceGrants(actor, 'get_task')).filter((grant) => grant.mode === 'customer_agent')
+      const applicableTask = actor.type === 'service'
+        ? await AccessService.getAuthorizedTask(args.taskId, actor, 'read_task')
+        : undefined;
+      const applicableGrants = applicableTask && actor.type === 'service'
+        ? (await AccessService.getServiceGrants(actor, 'get_task')).filter((grant) =>
+            grant.workspaceId === applicableTask.workspaceId && (!grant.projectId || grant.projectId === applicableTask.projectId))
         : [];
-      if (actor.type === 'service' && customerScopes.length > 0) {
+      const applicableCustomerScopes = applicableGrants.filter((grant) => grant.mode === 'customer_agent');
+      const hasInternalGrant = applicableGrants.some((grant) => grant.mode !== 'customer_agent');
+      if (actor.type === 'service' && !hasInternalGrant && applicableCustomerScopes.length > 0) {
         const sActor = actor as ServiceActor;
         const crmContext = sActor.crmContext;
         if (!crmContext?.crmInstanceId) {
@@ -356,7 +365,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           crmInstanceId: crmContext.crmInstanceId,
           crmContactId: crmContext.crmContactId,
           crmConversationId: crmContext.crmConversationId,
-        }, customerScopes.map(({ workspaceId, projectId }) => ({ workspaceId, projectId })));
+        }, applicableCustomerScopes.map(({ workspaceId, projectId }) => ({ workspaceId, projectId })));
 
         return { task };
       }
@@ -471,7 +480,13 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       });
 
       const sActor = actor.type === 'service' ? (actor as ServiceActor) : null;
-      const isCustomerAgent = sActor?.mode === 'customer_agent';
+      const taskForPolicy = sActor ? await AccessService.getAuthorizedTask(args.taskId, sActor, 'share_task') : undefined;
+      const applicableShareGrants = sActor && taskForPolicy
+        ? (await AccessService.getServiceGrants(sActor, 'create_task_share')).filter((grant) =>
+            grant.canShare && grant.workspaceId === taskForPolicy.workspaceId &&
+            (!grant.projectId || grant.projectId === taskForPolicy.projectId))
+        : [];
+      const isCustomerAgent = applicableShareGrants.some((grant) => grant.mode === 'customer_agent');
 
       return {
         shareId: share.shareId,

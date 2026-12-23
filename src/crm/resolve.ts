@@ -22,6 +22,11 @@ export interface CrmResolveResult {
   candidatesCount?: number;
 }
 
+export interface CrmResolveGrantScope {
+  workspaceId: string;
+  projectId?: string | null;
+}
+
 /**
  * Algoritmo determinístico de resolução de contexto CRM (E4.2-a / Seção 9.2).
  *
@@ -31,7 +36,8 @@ export interface CrmResolveResult {
  */
 export async function resolveCrmContext(
   input: CrmResolveInput,
-  allowedWorkspaceIds?: readonly string[]
+  allowedWorkspaceIds?: readonly string[],
+  grantScopes?: readonly CrmResolveGrantScope[]
 ): Promise<CrmResolveResult> {
   const instanceId = input.crmInstanceId?.trim();
   if (!instanceId) {
@@ -48,6 +54,12 @@ export async function resolveCrmContext(
     return { status: 'NOT_FOUND', reason: 'Nenhum vínculo ou rota ativa encontrada para os dados fornecidos do CRM.' };
   }
   const workspaceScope = allowedWorkspaceIds ? { workspaceId: { in: [...allowedWorkspaceIds] } } : {};
+  const workspaceGrantIds = grantScopes
+    ? [...new Set(grantScopes.filter((scope) => !scope.projectId).map((scope) => scope.workspaceId))]
+    : allowedWorkspaceIds;
+  const canUseProject = (workspaceId: string, projectId: string) => !grantScopes || grantScopes.some((scope) =>
+    scope.workspaceId === workspaceId && (!scope.projectId || scope.projectId === projectId));
+  const canUseWorkspace = (workspaceId: string) => !grantScopes || workspaceGrantIds?.includes(workspaceId) === true;
 
   // 1. Precedência 1: Contexto fixado da conversa (ConversationProjectContext)
   if (conversationId) {
@@ -70,7 +82,7 @@ export async function resolveCrmContext(
       const wsActive = convContext.workspace && !convContext.workspace.isArchived && !convContext.workspace.deletedAt;
       const projActive = convContext.project && !convContext.project.isArchived && !convContext.project.deletedAt;
 
-      if (!isExpired && wsActive && projActive) {
+      if (!isExpired && wsActive && projActive && canUseProject(convContext.workspace.id, convContext.project.id)) {
         return {
           status: 'FOUND',
           destination: {
@@ -99,7 +111,7 @@ export async function resolveCrmContext(
     });
 
     const activeLinks = contactLinks.filter(
-      (l) => l.workspace && !l.workspace.isArchived && !l.workspace.deletedAt
+      (l) => l.workspace && !l.workspace.isArchived && !l.workspace.deletedAt && canUseWorkspace(l.workspace.id)
     );
 
     if (activeLinks.length === 1) {
@@ -136,7 +148,7 @@ export async function resolveCrmContext(
     });
 
     const activeRoutes = inboxRoutes.filter(
-      (r) => r.workspace && !r.workspace.isArchived && !r.workspace.deletedAt
+      (r) => r.workspace && !r.workspace.isArchived && !r.workspace.deletedAt && canUseWorkspace(r.workspace.id)
     );
 
     if (activeRoutes.length === 1 && activeRoutes[0].isExclusive === true) {
