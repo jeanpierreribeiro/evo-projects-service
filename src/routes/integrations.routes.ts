@@ -6,6 +6,7 @@ import { ValidationError, ForbiddenError } from '../errors/app-error.js';
 
 const createPrincipalSchema = z
   .object({
+    workspaceId: z.string().min(1, 'workspaceId é obrigatório'),
     name: z.string().min(1, 'Nome é obrigatório').max(100),
     description: z.string().max(500).optional(),
   })
@@ -15,13 +16,15 @@ const createGrantSchema = z
   .object({
     workspaceId: z.string().min(1, 'workspaceId é obrigatório'),
     projectId: z.string().optional(),
-    tools: z.array(z.string()).min(1, 'Ao menos uma ferramenta deve ser concedida'),
-    allowedFields: z.array(z.string()).optional(),
-    mode: z.enum(['internal', 'customer_support']).optional(),
+    tools: z.array(z.enum(['list_workspaces', 'list_projects', 'list_tasks', 'get_task', 'create_task', 'update_task', 'create_task_share', 'resolve_workspace'])).min(1, 'Ao menos uma ferramenta deve ser concedida'),
+    allowedFields: z.array(z.string().min(1).max(100)).optional(),
+    mode: z.enum(['internal', 'customer_agent']).optional(),
     canShare: z.boolean().optional(),
     expiresInDays: z.number().int().positive().max(365).optional(),
   })
   .strict();
+
+const issueCredentialSchema = z.object({ expiresInDays: z.number().int().min(1).max(365).optional() }).strict();
 
 export async function integrationsRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', authMiddleware);
@@ -53,7 +56,7 @@ export async function integrationsRoutes(fastify: FastifyInstance) {
         throw new ValidationError(parsed.error.issues[0]?.message || 'Dados inválidos');
       }
 
-      const principal = await IntegrationService.createPrincipal(parsed.data);
+      const principal = await IntegrationService.createPrincipal(request.actor!, parsed.data);
       return reply.status(201).send({ data: principal });
     }
   );
@@ -73,9 +76,9 @@ export async function integrationsRoutes(fastify: FastifyInstance) {
     },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const body = (request.body || {}) as { expiresInDays?: number };
-
-      const credential = await IntegrationService.issueCredential(id, body.expiresInDays);
+      const parsed = issueCredentialSchema.safeParse(request.body || {});
+      if (!parsed.success) throw new ValidationError(parsed.error.issues[0]?.message || 'Dados inválidos');
+      const credential = await IntegrationService.issueCredential(request.actor!, id, parsed.data.expiresInDays);
       return reply.status(201).send({ data: credential });
     }
   );
@@ -95,7 +98,7 @@ export async function integrationsRoutes(fastify: FastifyInstance) {
     },
     async (request) => {
       const { id } = request.params as { id: string };
-      const revoked = await IntegrationService.revokeCredential(id);
+      const revoked = await IntegrationService.revokeCredential(request.actor!, id);
       return { data: { id: revoked.id, revokedAt: revoked.revokedAt } };
     }
   );
@@ -120,7 +123,7 @@ export async function integrationsRoutes(fastify: FastifyInstance) {
         throw new ValidationError(parsed.error.issues[0]?.message || 'Dados inválidos');
       }
 
-      const grant = await IntegrationService.createGrant(id, parsed.data);
+      const grant = await IntegrationService.createGrant(request.actor!, id, parsed.data);
       return reply.status(201).send({ data: grant });
     }
   );
@@ -140,7 +143,7 @@ export async function integrationsRoutes(fastify: FastifyInstance) {
     },
     async (request) => {
       const { id } = request.params as { id: string };
-      const revoked = await IntegrationService.revokeGrant(id);
+      const revoked = await IntegrationService.revokeGrant(request.actor!, id);
       return { data: { id: revoked.id, revokedAt: revoked.revokedAt } };
     }
   );

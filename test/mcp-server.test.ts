@@ -66,14 +66,15 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     }
 
     // 1. ServicePrincipal Completo (todas as ferramentas + canShare)
-    fullPrincipal = await IntegrationService.createPrincipal({
+    fullPrincipal = await IntegrationService.createPrincipal(adminActor, {
+      workspaceId: workspace.id,
       name: `MCP Full Agent ${Date.now()}`,
       description: 'Agente MCP com acesso total',
     });
-    const fullCred = await IntegrationService.issueCredential(fullPrincipal.id, 7);
+    const fullCred = await IntegrationService.issueCredential(adminActor, fullPrincipal.id, 7);
     fullRawKey = fullCred.secretKey;
 
-    await IntegrationService.createGrant(fullPrincipal.id, {
+    await IntegrationService.createGrant(adminActor, fullPrincipal.id, {
       workspaceId: workspace.id,
       tools: ['list_workspaces', 'list_projects', 'list_tasks', 'get_task', 'create_task', 'update_task', 'create_task_share', 'resolve_workspace'],
       canShare: true,
@@ -81,14 +82,15 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     // 2. ServicePrincipal Restrito (apenas leitura, sem canShare)
-    restrictedPrincipal = await IntegrationService.createPrincipal({
+    restrictedPrincipal = await IntegrationService.createPrincipal(adminActor, {
+      workspaceId: workspace.id,
       name: `MCP ReadOnly Agent ${Date.now()}`,
       description: 'Agente restrito apenas para leitura',
     });
-    const restCred = await IntegrationService.issueCredential(restrictedPrincipal.id, 7);
+    const restCred = await IntegrationService.issueCredential(adminActor, restrictedPrincipal.id, 7);
     restrictedRawKey = restCred.secretKey;
 
-    await IntegrationService.createGrant(restrictedPrincipal.id, {
+    await IntegrationService.createGrant(adminActor, restrictedPrincipal.id, {
       workspaceId: workspace.id,
       tools: ['list_workspaces', 'list_projects', 'list_tasks', 'get_task'],
       canShare: false,
@@ -96,14 +98,15 @@ describe('T19, T06 & T20 - Servidor MCP, Controle de Acesso e Segurança CRM (E4
     });
 
     // 3. ServicePrincipal Modo Atendimento ao Cliente (customer_agent)
-    customerAgentPrincipal = await IntegrationService.createPrincipal({
+    customerAgentPrincipal = await IntegrationService.createPrincipal(adminActor, {
+      workspaceId: workspace.id,
       name: `MCP WhatsApp Bot ${Date.now()}`,
       description: 'Bot de atendimento a clientes via WhatsApp',
     });
-    const custCred = await IntegrationService.issueCredential(customerAgentPrincipal.id, 7);
+    const custCred = await IntegrationService.issueCredential(adminActor, customerAgentPrincipal.id, 7);
     customerAgentRawKey = custCred.secretKey;
 
-    await IntegrationService.createGrant(customerAgentPrincipal.id, {
+    await IntegrationService.createGrant(adminActor, customerAgentPrincipal.id, {
       workspaceId: workspace.id,
       tools: ['list_tasks', 'get_task', 'create_task', 'create_task_share', 'resolve_workspace'],
       canShare: true,
