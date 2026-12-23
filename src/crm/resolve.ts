@@ -29,7 +29,10 @@ export interface CrmResolveResult {
  * Ambiguidade ou ausência de vínculo NUNCA escreve.
  * O modelo/runtime nunca adivinha ou seleciona por ordem de cadastro.
  */
-export async function resolveCrmContext(input: CrmResolveInput): Promise<CrmResolveResult> {
+export async function resolveCrmContext(
+  input: CrmResolveInput,
+  allowedWorkspaceIds?: readonly string[]
+): Promise<CrmResolveResult> {
   const instanceId = input.crmInstanceId?.trim();
   if (!instanceId) {
     return {
@@ -41,6 +44,10 @@ export async function resolveCrmContext(input: CrmResolveInput): Promise<CrmReso
   const conversationId = input.crmConversationId?.trim();
   const contactId = input.crmContactId?.trim();
   const inboxId = input.crmInboxId?.trim();
+  if (allowedWorkspaceIds && allowedWorkspaceIds.length === 0) {
+    return { status: 'NOT_FOUND', reason: 'Nenhum vínculo ou rota ativa encontrada para os dados fornecidos do CRM.' };
+  }
+  const workspaceScope = allowedWorkspaceIds ? { workspaceId: { in: [...allowedWorkspaceIds] } } : {};
 
   // 1. Precedência 1: Contexto fixado da conversa (ConversationProjectContext)
   if (conversationId) {
@@ -50,6 +57,7 @@ export async function resolveCrmContext(input: CrmResolveInput): Promise<CrmReso
           crmInstanceId: instanceId,
           crmConversationId: conversationId,
         },
+        ...workspaceScope,
       },
       include: {
         workspace: { select: { id: true, name: true, isArchived: true, deletedAt: true } },
@@ -83,6 +91,7 @@ export async function resolveCrmContext(input: CrmResolveInput): Promise<CrmReso
       where: {
         crmInstanceId: instanceId,
         crmContactId: contactId,
+        ...workspaceScope,
       },
       include: {
         workspace: { select: { id: true, name: true, isArchived: true, deletedAt: true } },
@@ -119,6 +128,7 @@ export async function resolveCrmContext(input: CrmResolveInput): Promise<CrmReso
       where: {
         crmInstanceId: instanceId,
         crmInboxId: inboxId,
+        ...workspaceScope,
       },
       include: {
         workspace: { select: { id: true, name: true, isArchived: true, deletedAt: true } },

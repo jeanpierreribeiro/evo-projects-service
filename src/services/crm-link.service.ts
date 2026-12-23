@@ -3,6 +3,14 @@ import { AccessService } from './access.service.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, ConflictError } from '../errors/app-error.js';
 
+function isUniqueConstraint(error: unknown, fields: string[]): boolean {
+  const prismaError = error as { code?: string; meta?: { target?: string[] | string } };
+  if (prismaError?.code !== 'P2002') return false;
+  const target = prismaError.meta?.target;
+  if (Array.isArray(target)) return fields.every((field) => target.includes(field));
+  return typeof target === 'string' && fields.every((field) => target.includes(field));
+}
+
 export interface CreateContactLinkInput {
   crmInstanceId: string;
   crmContactId: string;
@@ -64,17 +72,24 @@ export class CrmLinkService {
       throw new ConflictError('Este contato do CRM já está vinculado a este Workspace.');
     }
 
-    return prisma.workspaceContactLink.create({
-      data: {
-        workspaceId,
-        crmInstanceId: data.crmInstanceId.trim(),
-        crmContactId: data.crmContactId.trim(),
-        contactName: data.contactName?.trim() || null,
-        contactPhone: data.contactPhone?.trim() || null,
-        contactEmail: data.contactEmail?.trim() || null,
-        createdByUserId: actor.id,
-      },
-    });
+    try {
+      return await prisma.workspaceContactLink.create({
+        data: {
+          workspaceId,
+          crmInstanceId: data.crmInstanceId.trim(),
+          crmContactId: data.crmContactId.trim(),
+          contactName: data.contactName?.trim() || null,
+          contactPhone: data.contactPhone?.trim() || null,
+          contactEmail: data.contactEmail?.trim() || null,
+          createdByUserId: actor.id,
+        },
+      });
+    } catch (error) {
+      if (isUniqueConstraint(error, ['workspaceId', 'crmInstanceId', 'crmContactId'])) {
+        throw new ConflictError('Este contato do CRM já está vinculado a este Workspace.');
+      }
+      throw error;
+    }
   }
 
   /**
@@ -194,31 +209,46 @@ export class CrmLinkService {
       ? new Date(Date.now() + data.expiresInHours * 60 * 60 * 1000)
       : new Date(Date.now() + 24 * 60 * 60 * 1000); // Padrão 24 horas
 
-    return prisma.conversationProjectContext.upsert({
-      where: {
-        crmInstanceId_crmConversationId: {
-          crmInstanceId: data.crmInstanceId.trim(),
-          crmConversationId: data.crmConversationId.trim(),
-        },
-      },
-      create: {
-        workspaceId,
-        projectId: project.id,
-        crmInstanceId: data.crmInstanceId.trim(),
-        crmConversationId: data.crmConversationId.trim(),
-        crmContactId: data.crmContactId?.trim() || null,
-        active: true,
-        expiresAt,
-        createdByUserId: actor.id,
-      },
-      update: {
-        workspaceId,
-        projectId: project.id,
-        crmContactId: data.crmContactId?.trim() || null,
-        active: true,
-        expiresAt,
-      },
+    const key = {
+      crmInstanceId: data.crmInstanceId.trim(),
+      crmConversationId: data.crmConversationId.trim(),
+    };
+    const update = {
+      projectId: project.id,
+      crmContactId: data.crmContactId?.trim() || null,
+      active: true,
+      expiresAt,
+    };
+
+    // Atualização condicional: a chave CRM é global, mas só o workspace dono pode alterá-la.
+    const updated = await prisma.conversationProjectContext.updateMany({
+      where: { ...key, workspaceId },
+      data: update,
     });
+    if (updated.count > 0) {
+      return prisma.conversationProjectContext.findUniqueOrThrow({
+        where: { crmInstanceId_crmConversationId: key },
+      });
+    }
+
+    try {
+      return await prisma.conversationProjectContext.create({
+        data: {
+          workspaceId,
+          projectId: project.id,
+          ...key,
+          crmContactId: data.crmContactId?.trim() || null,
+          active: true,
+          expiresAt,
+          createdByUserId: actor.id,
+        },
+      });
+    } catch (error) {
+      if (isUniqueConstraint(error, ['crmInstanceId', 'crmConversationId'])) {
+        throw new ConflictError('Esta conversa já está vinculada a outro workspace.');
+      }
+      throw error;
+    }
   }
 
   /**
@@ -235,16 +265,27 @@ export class CrmLinkService {
       select: { crmInstanceId: true, crmContactId: true, contactName: true, contactPhone: true },
     });
 
-    const contactIds = linksInWorkspace.map((l) => l.crmContactId);
-
-    const allLinksForTheseContacts = await prisma.workspaceContactLink.findMany({
+    const contactKeys = [...new Map(linksInWorkspace.map((link) => [
+      `${link.crmInstanceId}\u0000${link.crmContactId}`,
+      { crmInstanceId: link.crmInstanceId, crmContactId: link.crmContactId },
+    ])).values()];
+    const allLinksForTheseContacts = contactKeys.length ? await prisma.workspaceContactLink.findMany({
       where: {
-        crmContactId: { in: contactIds },
+        OR: contactKeys,
       },
       include: {
-        workspace: { select: { id: true, name: true, isArchived: true } },
+        workspace: { select: { id: true, name: true, isArchived: true, deletedAt: true } },
       },
-    });
+    }) : [];
+
+    const candidateWorkspaceIds = [...new Set(allLinksForTheseContacts.map((link) => link.workspaceId))];
+    const authorizationChecks = await Promise.all(candidateWorkspaceIds.map(async (candidateWorkspaceId) => ({
+      workspaceId: candidateWorkspaceId,
+      decision: await AccessService.can(actor, 'read_workspace', { workspaceId: candidateWorkspaceId }),
+    })));
+    const authorizedWorkspaceIds = new Set(
+      authorizationChecks.filter((check) => check.decision.allowed).map((check) => check.workspaceId)
+    );
 
     const contactAmbiguities: Array<{
       crmContactId: string;
@@ -252,17 +293,20 @@ export class CrmLinkService {
       workspaces: Array<{ id: string; name: string }>;
     }> = [];
 
-    const groupedByContact = new Map<string, Array<{ id: string; name: string }>>();
+    const groupedByContact = new Map<string, Map<string, { id: string; name: string }>>();
     for (const l of allLinksForTheseContacts) {
-      if (l.workspace.isArchived) continue;
-      const arr = groupedByContact.get(l.crmContactId) || [];
-      arr.push({ id: l.workspace.id, name: l.workspace.name });
-      groupedByContact.set(l.crmContactId, arr);
+      if (l.workspace.isArchived || l.workspace.deletedAt || !authorizedWorkspaceIds.has(l.workspace.id)) continue;
+      const key = `${l.crmInstanceId}\u0000${l.crmContactId}`;
+      const arr = groupedByContact.get(key) || new Map<string, { id: string; name: string }>();
+      arr.set(l.workspace.id, { id: l.workspace.id, name: l.workspace.name });
+      groupedByContact.set(key, arr);
     }
 
-    for (const [contactId, wsList] of groupedByContact.entries()) {
+    for (const [key, wsById] of groupedByContact.entries()) {
+      const [instanceId, contactId] = key.split('\u0000');
+      const wsList = [...wsById.values()];
       if (wsList.length > 1) {
-        const item = linksInWorkspace.find((l) => l.crmContactId === contactId);
+        const item = linksInWorkspace.find((l) => l.crmInstanceId === instanceId && l.crmContactId === contactId);
         contactAmbiguities.push({
           crmContactId: contactId,
           contactName: item?.contactName,
@@ -285,10 +329,21 @@ export class CrmLinkService {
           { active: false },
           { expiresAt: { lt: new Date() } },
           { project: { isArchived: true } },
+          { project: { deletedAt: { not: null } } },
+          { project: { workspace: { isArchived: true } } },
+          { project: { workspace: { deletedAt: { not: null } } } },
+          { workspace: { isArchived: true } },
+          { workspace: { deletedAt: { not: null } } },
         ],
       },
       include: {
-        project: { select: { id: true, name: true, isArchived: true } },
+        workspace: { select: { id: true, name: true, isArchived: true, deletedAt: true } },
+        project: {
+          select: {
+            id: true, name: true, isArchived: true, deletedAt: true,
+            workspace: { select: { id: true, name: true, isArchived: true, deletedAt: true } },
+          },
+        },
       },
     });
 
