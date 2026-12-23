@@ -45,7 +45,7 @@ export class AccessService {
       tool.some((name) => (item.tools || []).includes(name)) &&
       (!context.fieldIds?.length || context.fieldIds.every((fieldId) => (item.allowedFields || []).includes(fieldId))) &&
       (action !== 'share_task' && action !== 'manage_share' || item.canShare) &&
-      (item.mode !== 'customer_agent' || ['read_workspace', 'read_project', 'read_column', 'read_task', 'read_operational_history', 'read_internal_comments', 'read_dashboard', 'share_task'].includes(action))
+      (item.mode !== 'customer_agent' || ['read_workspace', 'read_project', 'read_column', 'read_task', 'read_operational_history', 'read_internal_comments', 'read_dashboard', 'share_task', 'create_task'].includes(action))
     );
     return grant ? { allowed: true, role: 'MEMBER' } : { allowed: false, reason: 'SERVICE_GRANT_NOT_APPLICABLE' };
   }
