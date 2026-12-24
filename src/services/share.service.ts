@@ -1,4 +1,5 @@
 import prisma from '../db/prisma.js';
+import type { Prisma } from '@prisma/client';
 import { config } from '../config/env.js';
 import { Actor } from '../types/auth.js';
 import { AccessService } from './access.service.js';
@@ -51,31 +52,26 @@ export class ShareService {
   /**
    * Valida autorização do ator para gerenciar compartilhamento na tarefa.
    */
-  private static async getAuthorizedTaskForShare(actor: Actor, taskId: string) {
-    const task = await AccessService.getAuthorizedTask(taskId, actor, 'read_task');
-    const workspace = await AccessService.getAuthorizedWorkspace(task.workspaceId, actor);
-
-    // Se for ator de serviço, exige permissão explícita canShare no grant
-    if (actor.type === 'service') {
-      const grant = await prisma.integrationGrant.findFirst({
-        where: {
-          principalId: actor.id,
-          workspaceId: task.workspaceId,
-          canShare: true,
-          revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-        },
-      });
-
-      if (!grant) {
-        throw new ForbiddenError(
-          'A credencial de serviço não possui grant com permissão canShare neste workspace.',
-          'SERVICE_GRANT_MISSING_CAN_SHARE'
-        );
-      }
-    }
+  private static async getAuthorizedTaskForShare(actor: Actor, taskId: string, action = 'share_task') {
+    const task = await AccessService.getAuthorizedTask(taskId, actor, action);
+    const workspace = await AccessService.getAuthorizedWorkspace(task.workspaceId, actor, action, task.projectId);
 
     return { task, workspace };
+  }
+
+  private static async assertShareManager(actor: Actor, workspaceId: string, authorId?: string) {
+    const membership = await AccessService.getMembership(workspaceId, actor);
+    if (!membership) throw new NotFoundError('Recurso não encontrado.');
+    if (membership.role === 'ADMIN') return membership;
+    if (membership.role === 'MEMBER' && authorId === actor.id) return membership;
+    throw new ForbiddenError('Apenas administradores ou o criador podem gerenciar este link.');
+  }
+
+  private static assertParentsActive(task: any) {
+    if (task.isArchived || task.deletedAt || task.project?.isArchived || task.project?.deletedAt ||
+        task.project?.workspace?.isArchived || task.project?.workspace?.deletedAt) {
+      throw new NotFoundError('Compartilhamento indisponível.', 'SHARE_UNAVAILABLE');
+    }
   }
 
   /**
@@ -86,7 +82,7 @@ export class ShareService {
     taskId: string,
     options: CreateShareInput
   ): Promise<TaskPublicDTO> {
-    const { task } = await this.getAuthorizedTaskForShare(actor, taskId);
+    const { task } = await this.getAuthorizedTaskForShare(actor, taskId, 'share_task');
 
     const fullTask = await prisma.task.findUnique({
       where: { id: task.id },
@@ -123,13 +119,11 @@ export class ShareService {
   static async createShare(
     actor: Actor,
     taskId: string,
-    input: CreateShareInput
+    input: CreateShareInput,
+    tx?: Prisma.TransactionClient
   ): Promise<ShareIssuedDTO> {
-    const { task, workspace } = await this.getAuthorizedTaskForShare(actor, taskId);
-
-    if (task.isArchived) {
-      throw new ValidationError('Não é possível compartilhar tarefas arquivadas.');
-    }
+    const { task, workspace } = await this.getAuthorizedTaskForShare(actor, taskId, 'share_task');
+    this.assertParentsActive(task);
 
     // Validação de prazo de expiração (E2.1-c)
     const days = input.expiresInDays ?? config.shareDefaultExpirationDays;
@@ -209,8 +203,8 @@ export class ShareService {
 
     // Persistência atômica no banco + Activity
     const actorName = (actor as any).name || (actor.type === 'service' ? 'Integração' : 'Operador');
-    const share = await prisma.$transaction(async (tx: any) => {
-      const created = await tx.taskShare.create({
+    const createInTransaction = async (client: any) => {
+      const created = await client.taskShare.create({
         data: {
           workspaceId: workspace.id,
           taskId: task.id,
@@ -245,7 +239,7 @@ export class ShareService {
       });
 
       // Registro de atividade SEM segredos, tokens ou links
-      await tx.activity.create({
+      await client.activity.create({
         data: {
           workspaceId: workspace.id,
           projectId: task.projectId,
@@ -265,7 +259,8 @@ export class ShareService {
       });
 
       return created;
-    });
+    };
+    const share = tx ? await createInTransaction(tx) : await prisma.$transaction(createInTransaction);
 
     const publicUrl = `${config.publicBaseUrl}/p/task/${rawToken}`;
 
@@ -286,14 +281,16 @@ export class ShareService {
     taskId: string,
     paginationQuery: { cursor?: string; limit?: string | number } = {}
   ): Promise<PaginationResult<ShareManagementDTO>> {
-    const { task } = await this.getAuthorizedTaskForShare(actor, taskId);
+    const { task } = await this.getAuthorizedTaskForShare(actor, taskId, 'read_task');
 
     const whereClause: any = {
       taskId: task.id,
     };
 
-    // Se for usuário com papel MEMBER, limita aos que ele próprio criou
-    if (actor.type === 'user' && actor.role === 'MEMBER') {
+    const membership = await AccessService.getMembership(task.workspaceId, actor);
+    if (!membership) throw new NotFoundError('Recurso não encontrado.');
+    if (membership.role === 'VIEWER') throw new ForbiddenError();
+    if (membership.role === 'MEMBER') {
       whereClause.createdById = actor.id;
     }
 
@@ -348,12 +345,11 @@ export class ShareService {
       throw new NotFoundError('Compartilhamento não encontrado.');
     }
 
-    const { task } = await this.getAuthorizedTaskForShare(actor, share.taskId);
+    const { task } = await this.getAuthorizedTaskForShare(actor, share.taskId, 'share_task');
 
     // Verificação de permissão: ADMIN ou criador original
-    if (actor.type === 'user' && actor.role === 'MEMBER' && share.createdById !== actor.id) {
-      throw new ForbiddenError('Apenas administradores ou o criador podem alterar este link.');
-    }
+    await this.assertShareManager(actor, task.workspaceId, share.createdById);
+    this.assertParentsActive(task);
 
     // Controle de versão otimista
     if (input.expectedVersion !== undefined && share.version !== input.expectedVersion) {
@@ -515,11 +511,9 @@ export class ShareService {
       throw new NotFoundError('Compartilhamento não encontrado.');
     }
 
-    await this.getAuthorizedTaskForShare(actor, share.taskId);
+    await this.getAuthorizedTaskForShare(actor, share.taskId, 'share_task');
 
-    if (actor.type === 'user' && actor.role === 'MEMBER' && share.createdById !== actor.id) {
-      throw new ForbiddenError('Apenas administradores ou o criador podem revogar este link.');
-    }
+    await this.assertShareManager(actor, share.workspaceId, share.createdById);
 
     if (share.revokedAt) {
       return { success: true, revokedAt: share.revokedAt.toISOString() };
@@ -578,11 +572,10 @@ export class ShareService {
       throw new NotFoundError('Compartilhamento não encontrado.');
     }
 
-    const { task, workspace } = await this.getAuthorizedTaskForShare(actor, existing.taskId);
+    const { task, workspace } = await this.getAuthorizedTaskForShare(actor, existing.taskId, 'share_task');
 
-    if (actor.type === 'user' && actor.role === 'MEMBER' && existing.createdById !== actor.id) {
-      throw new ForbiddenError('Apenas administradores ou o criador podem reemitir este link.');
-    }
+    await this.assertShareManager(actor, task.workspaceId, existing.createdById);
+    this.assertParentsActive(task);
 
     const now = new Date();
     const rawToken = generateShareToken();
@@ -705,7 +698,8 @@ export class ShareService {
       include: { workspace: true, project: true },
     });
 
-    if (!task || task.isArchived) {
+    if (!task || task.isArchived || task.deletedAt || task.project?.isArchived || task.project?.deletedAt ||
+        task.workspace?.isArchived || task.workspace?.deletedAt) {
       throw new NotFoundError('Compartilhamento indisponível.', 'SHARE_UNAVAILABLE');
     }
 

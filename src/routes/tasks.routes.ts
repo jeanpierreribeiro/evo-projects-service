@@ -221,14 +221,16 @@ export async function tasksRoutes(fastify: FastifyInstance) {
         const scopeKey = IdempotencyService.buildScopeKey(
           actor.id,
           project.workspaceId,
-          'create_task',
+          `create_task:${projectId}`,
           idempotencyKey
         );
 
-        const result = await IdempotencyService.runIdempotent(scopeKey, parsed.data, async () => {
-          const task = await TaskService.createTask(projectId, parsed.data, actor);
+        const result = await IdempotencyService.runIdempotent(scopeKey, { projectId, ...parsed.data }, async (tx) => {
+          const task = await TaskService.createTask(projectId, parsed.data, actor, tx);
           return { statusCode: 201, result: { data: task } };
         });
+
+        if (!result.fromCache) await TaskService.publishCreatedTaskSideEffects(result.result.data, actor);
 
         return reply.status(result.statusCode).send(result.result);
       }

@@ -62,7 +62,7 @@ describe('T05 - Ciclo de Vida de Membros, Idempotência e Último ADMIN (E1.6)',
       if (where.workspaceId_userId) {
         const { workspaceId: ws, userId } = where.workspaceId_userId;
         if (ws === workspaceId && userId === adminActor.id) {
-          return { role: 'ADMIN', active: true };
+          return { role: 'ADMIN', status: 'ACTIVE' };
         }
       }
       return null;
@@ -101,10 +101,10 @@ describe('T05 - Ciclo de Vida de Membros, Idempotência e Último ADMIN (E1.6)',
         if (where.workspaceId_userId) {
           const { userId } = where.workspaceId_userId;
           if (userId === adminActor.id) {
-            return { role: 'ADMIN', active: true };
+            return { role: 'ADMIN', status: 'ACTIVE' };
           }
           if (userId === 'usr-already-member') {
-            return { role: 'MEMBER', active: true }; // Já existe!
+            return { role: 'MEMBER', status: 'ACTIVE' }; // Já existe!
           }
         }
         return null;
@@ -134,10 +134,11 @@ describe('T05 - Ciclo de Vida de Membros, Idempotência e Último ADMIN (E1.6)',
             workspaceId,
             userId: 'usr-admin-1',
             role: 'ADMIN',
+            status: 'ACTIVE',
           };
         }
         if (where.workspaceId_userId) {
-          return { role: 'ADMIN', active: true };
+          return { role: 'ADMIN', status: 'ACTIVE' };
         }
         return null;
       });
@@ -160,11 +161,12 @@ describe('T05 - Ciclo de Vida de Membros, Idempotência e Último ADMIN (E1.6)',
             workspaceId,
             userId: 'usr-admin-2',
             role: 'ADMIN',
+            status: 'ACTIVE',
             name: 'Segundo Admin',
           };
         }
         if (where.workspaceId_userId) {
-          return { role: 'ADMIN', active: true };
+          return { role: 'ADMIN', status: 'ACTIVE' };
         }
         return null;
       });

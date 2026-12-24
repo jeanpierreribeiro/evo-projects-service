@@ -19,7 +19,8 @@ export async function inboxRoutes(fastify: FastifyInstance) {
     },
     async (request) => {
       const { workspaceId } = request.params as { workspaceId: string };
-      const query = request.query as any;
+      const query = { ...(request.query as any) };
+      if (query.unreadOnly === '1') query.unreadOnly = true;
       const actor = request.actor!;
 
       return NotificationService.listByUser(workspaceId, actor, query);

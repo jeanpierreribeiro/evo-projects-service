@@ -13,13 +13,13 @@ const createProjectSchema = z
     description: z.string().max(50000).optional(),
     color: z.string().optional(),
     icon: z.string().optional(),
-    backlogColumnId: z.string().optional(),
   })
   .strict();
 
 const updateProjectSchema = createProjectSchema
   .partial()
   .extend({
+    backlogColumnId: z.string().nullable().optional(),
     isArchived: z.boolean().optional(),
   })
   .strict();
@@ -88,8 +88,8 @@ export async function projectsRoutes(fastify: FastifyInstance) {
           idempotencyKey
         );
 
-        const result = await IdempotencyService.runIdempotent(scopeKey, parsed.data, async () => {
-          const project = await ProjectService.createProject(workspaceId, parsed.data, actor);
+        const result = await IdempotencyService.runIdempotent(scopeKey, { workspaceId, ...parsed.data }, async (tx) => {
+          const project = await ProjectService.createProject(workspaceId, parsed.data, actor, tx);
           return { statusCode: 201, result: { data: project } };
         });
 

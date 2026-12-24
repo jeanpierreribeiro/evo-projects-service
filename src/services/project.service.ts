@@ -6,6 +6,7 @@ import { WorkspaceService } from './workspace.service.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, ConflictError } from '../errors/app-error.js';
 import { parsePaginationParams, buildCursorResponse } from '../utils/pagination.js';
+import type { Prisma } from '@prisma/client';
 
 function slugify(text: string): string {
   return text
@@ -23,11 +24,12 @@ export class ProjectService {
     workspaceId: string,
     actor: Actor,
     includeArchived = false,
-    paginationQuery: { cursor?: string; limit?: string | number } = {}
+    paginationQuery: { cursor?: string; limit?: string | number } = {},
+    authorizationAction = 'read_project'
   ) {
     // Workspace excluído logicamente não tem projetos: a rota responde 404.
     await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
-    await AccessService.assertCan(actor, 'read_project', { workspaceId });
+    await AccessService.assertCan(actor, authorizationAction, { workspaceId });
     const { cursor, limit } = parsePaginationParams(paginationQuery);
 
     const projects = await prisma.project.findMany({
@@ -101,15 +103,23 @@ export class ProjectService {
       icon?: string;
       backlogColumnId?: string;
     },
-    actor: Actor
+    actor: Actor,
+    transactionClient?: Prisma.TransactionClient
   ) {
     // Workspace excluído logicamente não recebe projeto: a rota responde 404.
     await WorkspaceService.assertWorkspaceNotDeleted(workspaceId);
     await AccessService.assertCan(actor, 'create_project', { workspaceId });
 
+    if (data.backlogColumnId !== undefined) {
+      throw new ValidationError(
+        'Não é permitido informar backlogColumnId na criação do projeto; a coluna Backlog é definida automaticamente.'
+      );
+    }
+
+    const db = transactionClient ?? prisma;
     let slug = slugify(data.name);
     let count = 1;
-    while (await prisma.project.findUnique({ where: { workspaceId_slug: { workspaceId, slug } } })) {
+    while (await db.project.findUnique({ where: { workspaceId_slug: { workspaceId, slug } } })) {
       slug = `${slugify(data.name)}-${count++}`;
     }
 
@@ -119,7 +129,7 @@ export class ProjectService {
       if (!/^[A-Z0-9]{2,10}$/.test(key)) {
         throw new ValidationError('A chave do projeto deve ter entre 2 e 10 caracteres alfanuméricos maiúsculos (ex: PROJ, ALF, DEV).');
       }
-      const existingKey = await prisma.project.findUnique({
+      const existingKey = await db.project.findUnique({
         where: { workspaceId_key: { workspaceId, key } },
       });
       if (existingKey) {
@@ -130,12 +140,12 @@ export class ProjectService {
       const baseKey = candidate.length >= 2 ? candidate : 'PRJ';
       key = baseKey;
       let countKey = 1;
-      while (await prisma.project.findUnique({ where: { workspaceId_key: { workspaceId, key } } })) {
+      while (await db.project.findUnique({ where: { workspaceId_key: { workspaceId, key } } })) {
         key = `${baseKey.slice(0, 6)}${countKey++}`;
       }
     }
 
-    const project = await prisma.project.create({
+    const project = await db.project.create({
       data: {
         workspaceId,
         name: data.name,
@@ -162,14 +172,14 @@ export class ProjectService {
       },
     });
 
-    // Configura backlogColumnId padrão se não fornecido
+    // Configura a coluna Backlog criada automaticamente
     const backlogCol = project.columns.find((c) => c.name === 'Backlog') || project.columns[0];
-    if (backlogCol && !project.backlogColumnId) {
-      await prisma.project.update({
+    if (backlogCol) {
+      await db.project.update({
         where: { id: project.id },
-        data: { backlogColumnId: data.backlogColumnId || backlogCol.id },
+        data: { backlogColumnId: backlogCol.id },
       });
-      (project as any).backlogColumnId = data.backlogColumnId || backlogCol.id;
+      (project as any).backlogColumnId = backlogCol.id;
     }
 
     await ActivityService.log({
@@ -179,13 +189,13 @@ export class ProjectService {
       userName: (actor as any).name || 'Usuário',
       action: 'created_project',
       details: { projectName: project.name, projectKey: project.key },
-    });
+    }, transactionClient);
 
     return project;
   }
 
-  static async getProject(id: string, actor: Actor, expectedWorkspaceId?: string) {
-    const project = await AccessService.getAuthorizedProject(id, actor, 'read_project', expectedWorkspaceId);
+  static async getProject(id: string, actor: Actor, expectedWorkspaceId?: string, authorizationAction = 'read_project') {
+    const project = await AccessService.getAuthorizedProject(id, actor, authorizationAction, expectedWorkspaceId);
     const columns = await prisma.column.findMany({
       where: { projectId: project.id },
       orderBy: { position: 'asc' },

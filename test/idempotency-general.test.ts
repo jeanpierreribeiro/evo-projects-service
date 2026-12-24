@@ -100,6 +100,67 @@ describe('E3.5-d / T20 - Idempotência Geral (IdempotencyService)', () => {
     ).rejects.toThrow(ConflictError);
   });
 
+  it('deve reutilizar uma chave expirada mesmo quando o novo corpo é diferente', async () => {
+    const scopeKey = `test-idem:${Date.now()}:expired-mismatch`;
+    await prisma.idempotencyRecord.create({
+      data: {
+        scopeKey,
+        requestHash: 'hash-antigo',
+        statusCode: 201,
+        responseJson: { id: 'resultado-antigo' },
+        expiresAt: new Date(Date.now() - 1000),
+      },
+    });
+
+    let executedTimes = 0;
+    const result = await IdempotencyService.runIdempotent(scopeKey, { title: 'novo' }, async () => {
+      executedTimes++;
+      return { statusCode: 201, result: { id: 'resultado-novo' } };
+    });
+
+    expect(executedTimes).toBe(1);
+    expect(result.fromCache).toBe(false);
+    expect(result.result.id).toBe('resultado-novo');
+  });
+
+  it('passa a transação à operação e redige somente a resposta persistida', async () => {
+    const scopeKey = `test-idem:${Date.now()}:redact`;
+    const response = { shareId: 'share-1', url: 'https://example.test/secret', pin: '123456' };
+    let operationTx: any;
+
+    const first = await IdempotencyService.runIdempotent(
+      scopeKey,
+      { expiresInDays: 7 },
+      async (tx) => {
+        operationTx = tx;
+        return { statusCode: 201, result: response };
+      },
+      { redact: ({ pin: _pin, url: _url, ...safe }) => safe }
+    );
+
+    expect(operationTx).toBeDefined();
+    expect(first.result).toEqual(response);
+    const stored = await prisma.idempotencyRecord.findUnique({ where: { scopeKey } });
+    expect(stored?.responseJson).toEqual({ shareId: 'share-1' });
+  });
+
+  it('reverte a criação da tarefa se a gravação do registro idempotente falhar', async () => {
+    const scopeKey = `test-idem:${Date.now()}:rollback-task`;
+    const title = `Rollback idempotência ${Date.now()}`;
+    const before = await prisma.task.count({ where: { projectId, title } });
+
+    await expect(
+      IdempotencyService.runIdempotent(scopeKey, { projectId, title }, async (tx) => {
+        const task = await TaskService.createTask(projectId, { title, columnId }, actor, tx);
+        // statusCode inválido faz o Prisma recusar o upsert do registro, depois da
+        // mutação; a transação externa deve reverter a tarefa também.
+        return { statusCode: 'invalido' as unknown as number, result: { task } };
+      })
+    ).rejects.toThrow();
+
+    expect(await prisma.task.count({ where: { projectId, title } })).toBe(before);
+  });
+
   it('deve serializar requisições concorrentes para a mesma chave sem duplicar a operação', async () => {
     const scopeKey = `test-idem:${Date.now()}:concurrent`;
     const payload = { action: 'concurrent_job', key: 'parallel' };

@@ -16,7 +16,7 @@ const createColumnSchema = z
   })
   .strict();
 
-const updateColumnSchema = createColumnSchema.partial().strict();
+const updateColumnSchema = createColumnSchema.omit({ position: true }).partial().strict();
 
 const reorderColumnsSchema = z
   .object({
@@ -201,20 +201,30 @@ export async function columnsRoutes(fastify: FastifyInstance) {
         throw new ValidationError('Lista de ordenação inválida.');
       }
 
-      // Valida que TODAS as colunas pertencem ao projeto (E1.4-c: checagem de cada ID em lote)
-      const columnIds = parsed.data.columns.map((c) => c.id);
-      const existingCount = await prisma.column.count({
-        where: {
-          id: { in: columnIds },
-          projectId: project.id,
-        },
-      });
-
-      if (existingCount !== columnIds.length) {
-        throw new NotFoundError('Uma ou mais colunas não pertencem ao projeto indicado.');
-      }
-
       await withProjectLock(project.id, async (tx) => {
+        const projectColumns = await tx.column.findMany({
+          where: { projectId: project.id },
+          orderBy: { position: 'asc' },
+          select: { id: true },
+        });
+        const projectColumnIds = new Set(projectColumns.map((c) => c.id));
+        const submittedIds = parsed.data.columns.map((c) => c.id);
+
+        if (new Set(submittedIds).size !== submittedIds.length) {
+          throw new ValidationError('A lista de ordenação contém colunas duplicadas.');
+        }
+        if (submittedIds.some((id) => !projectColumnIds.has(id))) {
+          throw new NotFoundError('Uma ou mais colunas não pertencem ao projeto indicado.');
+        }
+        if (submittedIds.length !== projectColumns.length) {
+          throw new ValidationError('A reordenação deve incluir todas as colunas do projeto.');
+        }
+
+        const positions = parsed.data.columns.map((c) => c.position).sort((a, b) => a - b);
+        if (positions.some((position, index) => position !== index)) {
+          throw new ValidationError('As posições enviadas devem ser únicas e consecutivas de 0 a N-1.');
+        }
+
         for (const item of parsed.data.columns) {
           await tx.column.update({
             where: { id: item.id },

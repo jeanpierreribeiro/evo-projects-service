@@ -2,13 +2,14 @@ import crypto from 'crypto';
 import prisma from '../db/prisma.js';
 import { AccessService } from './access.service.js';
 import { ActivityService } from './activity.service.js';
-import { TaskService } from './task.service.js';
 import { getStorageProvider } from '../storage/index.js';
 import { validateFileBuffer } from '../utils/file-validator.js';
 import { LIMITS } from '../config/limits.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, ForbiddenError } from '../errors/app-error.js';
 import { hashToken } from '../share/crypto.js';
+import { withTransaction } from '../db/tx.js';
+import { ShareService } from './share.service.js';
 
 export interface AttachmentDTO {
   id: string;
@@ -91,36 +92,37 @@ export class AttachmentService {
     const storageResult = await getStorageProvider().save(storageKey, buffer);
 
     // Criação no banco de dados
-    const attachment = await prisma.attachment.create({
-      data: {
-        workspaceId: task.workspaceId,
-        taskId: task.id,
-        commentId: commentId || null,
-        storageKey,
-        filename: validated.sanitizedFilename,
-        mimeType: validated.mimeType,
-        sizeBytes: storageResult.sizeBytes,
-        hashSha256: storageResult.hashSha256,
-        uploadedById: actor.id,
-      },
-    });
+    let attachment;
+    try {
+      attachment = await withTransaction(async (tx) => {
+        const created = await tx.attachment.create({
+          data: {
+            workspaceId: task.workspaceId,
+            taskId: task.id,
+            commentId: commentId || null,
+            storageKey,
+            filename: validated.sanitizedFilename,
+            mimeType: validated.mimeType,
+            sizeBytes: storageResult.sizeBytes,
+            hashSha256: storageResult.hashSha256,
+            uploadedById: actor.id,
+          },
+        });
+        await ActivityService.log({
+          workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor,
+          action: 'attachment.uploaded',
+          details: { attachmentId: created.id, filename: created.filename, sizeBytes: created.sizeBytes,
+            mimeType: created.mimeType, isCommentAttachment: Boolean(commentId) },
+        }, tx);
+        await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
+        return created;
+      });
+    } catch (error) {
+      await getStorageProvider().delete(storageKey).catch(() => {});
+      throw error;
+    }
 
-    await ActivityService.log({
-      workspaceId: task.workspaceId,
-      projectId: task.projectId,
-      taskId: task.id,
-      actor,
-      action: 'attachment.uploaded',
-      details: {
-        attachmentId: attachment.id,
-        filename: attachment.filename,
-        sizeBytes: attachment.sizeBytes,
-        mimeType: attachment.mimeType,
-        isCommentAttachment: Boolean(commentId),
-      },
-    });
-
-    await TaskService.incrementTaskVersion(task.id);
+    await ShareService.touchPublicContent(task.id);
 
     return toAttachmentDTO(attachment);
   }
@@ -244,32 +246,34 @@ export class AttachmentService {
       throw new NotFoundError('Anexo não encontrado.');
     }
 
-    // Autorização por autoria ou ADMIN
-    await AccessService.assertCan(actor, 'delete_resource', {
-      workspaceId: attachment.workspaceId,
-      authorId: attachment.uploadedById,
-    });
+    await AccessService.getAuthorizedTask(attachment.taskId, actor, 'delete_resource');
+    const membership = await AccessService.getMembership(attachment.workspaceId, actor);
+    if (!membership) throw new NotFoundError('Anexo não encontrado.');
+    if (membership.role !== 'ADMIN' && attachment.uploadedById !== actor.id) {
+      throw new ForbiddenError('Apenas o autor do anexo ou um ADMIN pode removê-lo.', 'NOT_RESOURCE_AUTHOR');
+    }
 
-    await prisma.attachment.delete({
-      where: { id: attachmentId },
-    });
-
-    // Remove arquivo físico
+    const stored = await getStorageProvider().get(attachment.storageKey);
+    if (!stored) throw new NotFoundError('Arquivo físico não encontrado no armazenamento.');
+    const chunks: Buffer[] = [];
+    for await (const chunk of stored.stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const content = Buffer.concat(chunks);
     await getStorageProvider().delete(attachment.storageKey);
-
-    await ActivityService.log({
-      workspaceId: attachment.workspaceId,
-      projectId: attachment.task.projectId,
-      taskId: attachment.taskId,
-      actor,
-      action: 'attachment.deleted',
-      details: {
-        attachmentId,
-        filename: attachment.filename,
-      },
-    });
-
-    await TaskService.incrementTaskVersion(attachment.taskId);
+    try {
+      await withTransaction(async (tx) => {
+        await tx.attachment.delete({ where: { id: attachmentId } });
+        await ActivityService.log({
+          workspaceId: attachment.workspaceId, projectId: attachment.task.projectId,
+          taskId: attachment.taskId, actor, action: 'attachment.deleted',
+          details: { attachmentId, filename: attachment.filename },
+        }, tx);
+        await tx.task.update({ where: { id: attachment.taskId }, data: { version: { increment: 1 } } });
+      });
+    } catch (error) {
+      await getStorageProvider().save(attachment.storageKey, content).catch(() => {});
+      throw error;
+    }
+    await ShareService.touchPublicContent(attachment.taskId);
 
     return { success: true };
   }

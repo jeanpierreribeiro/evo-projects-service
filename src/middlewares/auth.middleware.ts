@@ -38,7 +38,9 @@ export async function authMiddleware(request: FastifyRequest, reply: FastifyRepl
 
     const { principal, grants } = authResult;
     const allowedWorkspaces = grants.map((g) => g.workspaceId);
-    const allowedTools = Array.from(new Set(grants.flatMap((g) => g.tools || [])));
+    // O catálogo anuncia a união; cada chamada consulta o grant aplicável ao
+    // recurso completo. Não derive autorização efetiva deste resumo.
+    const allowedTools = [...new Set(grants.flatMap((g) => g.tools || []))];
     const canShare = grants.some((g) => g.canShare);
 
     const crmInstanceHeader = request.headers['x-crm-instance-id'];
@@ -52,7 +54,9 @@ export async function authMiddleware(request: FastifyRequest, reply: FastifyRepl
     const initiatedByHeader = request.headers['x-initiated-by-user-id'];
     const initiatedByUserId = typeof initiatedByHeader === 'string' ? initiatedByHeader.trim() : undefined;
 
-    const effectiveMode = (grants[0]?.mode as any) || 'autonomous';
+    const effectiveMode = grants.length === 1 && grants[0].mode === 'customer_agent'
+      ? 'customer_agent'
+      : grants.length === 1 && grants[0].mode === 'operator_assist' ? 'operator_assist' : 'autonomous';
 
     request.actor = {
       type: 'service',

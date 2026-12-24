@@ -1,11 +1,65 @@
 import prisma from '../db/prisma.js';
 import { AccessService } from './access.service.js';
 import { ActivityService } from './activity.service.js';
+import { CustomFieldService } from './custom-field.service.js';
 import { withTransaction, withProjectLock } from '../db/tx.js';
 import { Actor } from '../types/auth.js';
 import { NotFoundError, ValidationError, ForbiddenError } from '../errors/app-error.js';
 import { toTaskInternalDTO } from '../dto/task-dto.js';
 import { fireTaskColumnChange } from '../ritmo/task-events.js';
+
+export interface IncompatibleCustomField {
+  fieldId: string;
+  fieldName: string;
+  sourceType: string;
+  targetFieldId: string;
+  targetFieldName: string;
+  targetType: string;
+  reason: 'INCOMPATIBLE_TYPE' | 'INVALID_VALUE';
+}
+
+type CustomFieldLike = {
+  id: string;
+  name: string;
+  type: string;
+  options: any;
+};
+
+type CustomFieldMappingResult =
+  | { compatible: true; storedValue: string | null }
+  | { compatible: false; reason: 'INCOMPATIBLE_TYPE' | 'INVALID_VALUE' };
+
+function evaluateCustomFieldMapping(
+  sourceField: CustomFieldLike,
+  targetField: CustomFieldLike,
+  rawValue: string | null
+): CustomFieldMappingResult {
+  if (sourceField.type !== targetField.type) {
+    return { compatible: false, reason: 'INCOMPATIBLE_TYPE' };
+  }
+  try {
+    const { storedValue } = CustomFieldService.validateFieldValue(targetField, rawValue);
+    return { compatible: true, storedValue };
+  } catch {
+    return { compatible: false, reason: 'INVALID_VALUE' };
+  }
+}
+
+function describeIncompatibleCustomField(
+  sourceField: CustomFieldLike,
+  targetField: CustomFieldLike,
+  reason: 'INCOMPATIBLE_TYPE' | 'INVALID_VALUE'
+): IncompatibleCustomField {
+  return {
+    fieldId: sourceField.id,
+    fieldName: sourceField.name,
+    sourceType: sourceField.type,
+    targetFieldId: targetField.id,
+    targetFieldName: targetField.name,
+    targetType: targetField.type,
+    reason,
+  };
+}
 
 export interface TransferPreviewResult {
   taskId: string;
@@ -37,6 +91,8 @@ export interface TransferPreviewResult {
   }>;
   sharesToRevokeCount: number;
   unmappedCustomFieldsCount: number;
+  incompatibleCustomFieldsCount: number;
+  incompatibleCustomFields: IncompatibleCustomField[];
 }
 
 export class TransferService {
@@ -131,10 +187,23 @@ export class TransferService {
       include: { field: true },
     });
 
-    const targetFieldNames = new Set(targetProject.customFields.map((f) => f.name.toLowerCase()));
-    const unmappedCustomFields = taskCustomValues.filter(
-      (v) => !targetFieldNames.has(v.field.name.toLowerCase())
+    const targetFieldsByName = new Map(
+      targetProject.customFields.map((f) => [f.name.toLowerCase(), f])
     );
+    const unmappedCustomFields = taskCustomValues.filter(
+      (v) => !targetFieldsByName.has(v.field.name.toLowerCase())
+    );
+    const incompatibleCustomFields: IncompatibleCustomField[] = [];
+    for (const cv of taskCustomValues) {
+      const targetField = targetFieldsByName.get(cv.field.name.toLowerCase());
+      if (!targetField) continue;
+      const mapping = evaluateCustomFieldMapping(cv.field, targetField, cv.value);
+      if (!mapping.compatible) {
+        incompatibleCustomFields.push(
+          describeIncompatibleCustomField(cv.field, targetField, mapping.reason)
+        );
+      }
+    }
 
     return {
       taskId: task.id,
@@ -157,6 +226,8 @@ export class TransferService {
       incompatibleRelations,
       sharesToRevokeCount: sharesCount,
       unmappedCustomFieldsCount: unmappedCustomFields.length,
+      incompatibleCustomFieldsCount: incompatibleCustomFields.length,
+      incompatibleCustomFields,
     };
   }
 
@@ -282,24 +353,41 @@ export class TransferService {
         include: { field: true },
       });
 
-      const targetFieldMap = new Map<string, string>();
+      const targetFieldMap = new Map<string, CustomFieldLike>();
       for (const tf of targetProject.customFields) {
-        targetFieldMap.set(tf.name.toLowerCase(), tf.id);
+        targetFieldMap.set(tf.name.toLowerCase(), tf);
       }
+      const discardedCustomFields: IncompatibleCustomField[] = [];
 
       for (const cv of customValues) {
-        const matchingTargetFieldId = targetFieldMap.get(cv.field.name.toLowerCase());
-        if (matchingTargetFieldId) {
-          await tx.customFieldValue.update({
-            where: { id: cv.id },
-            data: { fieldId: matchingTargetFieldId },
-          });
-        } else {
+        const targetField = targetFieldMap.get(cv.field.name.toLowerCase());
+        if (!targetField) {
           // Descarte com retenção implícita no histórico de auditoria
           await tx.customFieldValue.delete({
             where: { id: cv.id },
           });
+          continue;
         }
+
+        const mapping = evaluateCustomFieldMapping(cv.field, targetField, cv.value);
+        if (!mapping.compatible) {
+          discardedCustomFields.push(
+            describeIncompatibleCustomField(cv.field, targetField, mapping.reason)
+          );
+          await tx.customFieldValue.delete({
+            where: { id: cv.id },
+          });
+          continue;
+        }
+
+        const updateData: any = { fieldId: targetField.id };
+        if (mapping.storedValue !== cv.value) {
+          updateData.value = mapping.storedValue;
+        }
+        await tx.customFieldValue.update({
+          where: { id: cv.id },
+          data: updateData,
+        });
       }
 
       // Atualiza a tarefa com o novo projeto, coluna e taskNumber
@@ -356,6 +444,7 @@ export class TransferService {
             toTaskNumber: newTaskNumber,
             toDisplayCode: newDisplayCode,
             targetColumnId,
+            discardedCustomFields,
           },
         },
         tx

@@ -5,6 +5,8 @@ import { WorkspaceRole } from '@prisma/client';
 
 export interface AccessCheckContext {
   workspaceId: string;
+  projectId?: string;
+  fieldIds?: string[];
   authorId?: string;
   targetUserId?: string;
   isProjectArchived?: boolean;
@@ -23,6 +25,38 @@ export interface AccessDecision {
  * Garante isolamento estrito entre workspaces e ausência de bypass por super_admin.
  */
 export class AccessService {
+  private static readonly serviceToolByAction: Record<string, string[]> = {
+    mcp_list_projects: ['list_projects'], mcp_list_tasks: ['list_tasks'], mcp_get_task: ['get_task'],
+    read_workspace: ['list_workspaces'], read_project: ['list_projects', 'list_tasks'], read_column: ['list_tasks'],
+    read_task: ['get_task', 'list_tasks'], read_label: ['list_projects', 'list_tasks'], read_operational_history: ['get_task'],
+    read_internal_comments: ['get_task'], read_dashboard: ['list_workspaces'],
+    create_task: ['create_task'], edit_task: ['update_task'], move_task: ['update_task'],
+    share_task: ['create_task_share'], manage_share: ['create_task_share'],
+  };
+
+  static async canService(actor: Extract<Actor, { type: 'service' }>, action: string, context: AccessCheckContext): Promise<AccessDecision> {
+    const tool = this.serviceToolByAction[action];
+    if (!tool) return { allowed: false, reason: 'SERVICE_ACTION_NOT_GRANTED' };
+    const grants = await prisma.integrationGrant.findMany({
+      where: { principalId: actor.id, principal: { is: { ownerWorkspaceId: { not: null } } }, workspaceId: context.workspaceId, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      select: { id: true, projectId: true, tools: true, allowedFields: true, mode: true, canShare: true },
+    });
+    const grant = grants.find((item) =>
+      (!item.projectId || item.projectId === context.projectId) &&
+      tool.some((name) => (item.tools || []).includes(name)) &&
+      (!context.fieldIds?.length || context.fieldIds.every((fieldId) => (item.allowedFields || []).includes(fieldId))) &&
+      (action !== 'share_task' && action !== 'manage_share' || item.canShare) &&
+      (item.mode !== 'customer_agent' || ['mcp_list_projects', 'mcp_list_tasks', 'mcp_get_task', 'read_workspace', 'read_project', 'read_column', 'read_task', 'read_operational_history', 'read_internal_comments', 'read_dashboard', 'share_task', 'create_task'].includes(action))
+    );
+    return grant ? { allowed: true, role: 'MEMBER' } : { allowed: false, reason: 'SERVICE_GRANT_NOT_APPLICABLE' };
+  }
+
+  static async getServiceGrants(actor: Extract<Actor, { type: 'service' }>, tool: string) {
+    return prisma.integrationGrant.findMany({
+      where: { principalId: actor.id, principal: { is: { ownerWorkspaceId: { not: null } } }, tools: { has: tool }, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      select: { id: true, workspaceId: true, projectId: true, mode: true, canShare: true },
+    });
+  }
   /**
    * Obtém a associação ativa de um ator com um workspace.
    * Não aplica bypass por super_admin (Seção 3.5).
@@ -41,28 +75,17 @@ export class AccessService {
             userId: actor.id,
           },
         },
-        select: {
-          role: true,
-        },
+        select: { role: true, status: true },
       });
 
       if (!member) return null;
-      return { role: member.role as WorkspaceRoleType, active: true };
+      return { role: member.role as WorkspaceRoleType, active: member.status === 'ACTIVE' };
     }
 
-    // Para service principals (E1.7)
+    // Para service principals, a decisão final é sempre feita contra um grant
+    // aplicável à ação e ao projeto em can(). Não sintetize membership aqui.
     if (actor.type === 'service') {
-      const grant = await prisma.integrationGrant.findFirst({
-        where: {
-          principalId: actor.id,
-          workspaceId,
-          revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-        },
-      });
-
-      if (!grant) return null;
-      return { role: 'MEMBER', active: true };
+      return null;
     }
 
     // Para sessões públicas de PIN (Fase 2)
@@ -87,6 +110,8 @@ export class AccessService {
     if (!actor || !context?.workspaceId) {
       return { allowed: false, reason: 'INVALID_CONTEXT' };
     }
+
+    if (actor.type === 'service') return this.canService(actor, action, context);
 
     const membership = await this.getMembership(context.workspaceId, actor);
     if (!membership || !membership.active) {
@@ -240,7 +265,8 @@ export class AccessService {
   static async getAuthorizedWorkspace(
     workspaceId: string,
     actor: Actor,
-    action = 'read_workspace'
+    action = 'read_workspace',
+    projectId?: string
   ) {
     const workspace = await prisma.workspace.findUnique({
       where: { id: workspaceId },
@@ -261,6 +287,7 @@ export class AccessService {
 
     await this.assertCan(actor, action, {
       workspaceId: workspace.id,
+      projectId,
       isWorkspaceArchived: workspace.isArchived,
     });
     return workspace;
@@ -314,6 +341,7 @@ export class AccessService {
 
     await this.assertCan(actor, action, {
       workspaceId: project.workspaceId,
+      projectId: project.id,
       isProjectArchived: project.isArchived,
       isWorkspaceArchived: project.workspace?.isArchived,
     });
@@ -366,6 +394,7 @@ export class AccessService {
 
     await this.assertCan(actor, action, {
       workspaceId: column.project.workspaceId,
+      projectId: column.project.id,
       isProjectArchived: column.project.isArchived,
       isWorkspaceArchived: column.project.workspace.isArchived,
     });
@@ -382,7 +411,8 @@ export class AccessService {
     actor: Actor,
     action = 'read_task',
     expectedWorkspaceId?: string,
-    expectedProjectId?: string
+    expectedProjectId?: string,
+    fieldIds?: string[]
   ) {
     const task = await prisma.task.findUnique({
       where: { id: taskId },
@@ -447,6 +477,8 @@ export class AccessService {
 
     const role = await this.assertCan(actor, action, {
       workspaceId: task.workspaceId,
+      projectId: task.projectId,
+      fieldIds,
       isProjectArchived: task.project?.isArchived,
       isWorkspaceArchived: task.project?.workspace?.isArchived,
     });

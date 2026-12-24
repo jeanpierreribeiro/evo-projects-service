@@ -54,7 +54,7 @@ describe('PJ16 - update_task com dryRun no MCP responde sem 403', () => {
       },
       include: {
         members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { where: { isArchived: false, deletedAt: null } },
+        projects: { where: { isArchived: false, deletedAt: null }, orderBy: { createdAt: 'asc' } },
       },
     });
 
@@ -84,16 +84,17 @@ describe('PJ16 - update_task com dryRun no MCP responde sem 403', () => {
   });
 
   beforeEach(async () => {
-    const principal = await IntegrationService.createPrincipal({
+    const principal = await IntegrationService.createPrincipal(adminActor, {
+      workspaceId: workspace.id,
       name: `MCP DryRun Agent PJ16 ${Date.now()} ${Math.random().toString(36).slice(2, 6)}`,
       description: 'Agente de teste do dryRun de update_task',
     });
     principalId = principal.id;
 
-    const credential = await IntegrationService.issueCredential(principal.id, 7);
+    const credential = await IntegrationService.issueCredential(adminActor, principal.id, 7);
     rawKey = credential.secretKey;
 
-    await IntegrationService.createGrant(principal.id, {
+    await IntegrationService.createGrant(adminActor, principal.id, {
       workspaceId: workspace.id,
       tools: ['list_tasks', 'get_task', 'update_task'],
       mode: 'autonomous',

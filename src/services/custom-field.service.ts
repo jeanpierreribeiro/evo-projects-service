@@ -6,6 +6,7 @@ import { TaskService } from './task.service.js';
 import { Actor } from '../types/auth.js';
 import { ValidationError, NotFoundError, ConflictError } from '../errors/app-error.js';
 import { parseCivilDate } from '../utils/dates.js';
+import { withTransaction } from '../db/tx.js';
 
 export type CustomFieldType = 'text' | 'number' | 'select' | 'date';
 
@@ -354,7 +355,7 @@ export class CustomFieldService {
   }): Promise<TaskCustomFieldValueDTO> {
     const { taskId, fieldId, value, actor } = params;
 
-    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task');
+    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task', undefined, undefined, [fieldId]);
 
     const field = await prisma.customField.findUnique({
       where: { id: fieldId },
@@ -432,17 +433,85 @@ export class CustomFieldService {
   }): Promise<TaskCustomFieldValueDTO[]> {
     const { taskId, values, actor } = params;
 
-    const results: TaskCustomFieldValueDTO[] = [];
-    for (const item of values) {
-      const res = await this.setTaskCustomFieldValue({
-        taskId,
-        fieldId: item.fieldId,
-        value: item.value,
-        actor,
-      });
-      results.push(res);
-    }
-    return results;
+    const fieldIds = Array.from(new Set(values.map((item) => item.fieldId)));
+    const task = await AccessService.getAuthorizedTask(taskId, actor, 'edit_task', undefined, undefined, fieldIds);
+
+    // Valida todos os itens antes de gravar qualquer coisa
+    const fields = await prisma.customField.findMany({ where: { id: { in: fieldIds } } });
+    const fieldsById = new Map(fields.map((field) => [field.id, field]));
+
+    const prepared = values.map((item) => {
+      const field = fieldsById.get(item.fieldId);
+      if (!field) {
+        throw new NotFoundError('Campo personalizado não encontrado.');
+      }
+      if (field.projectId !== task.projectId) {
+        throw new ValidationError(
+          'Campo personalizado pertence a outro projeto e não pode ser associado a esta tarefa.'
+        );
+      }
+      const { storedValue, displayValue } = this.validateFieldValue(field, item.value);
+      return { field, storedValue, displayValue };
+    });
+
+    return withTransaction(async (tx) => {
+      const results: TaskCustomFieldValueDTO[] = [];
+      for (const item of prepared) {
+        if (item.storedValue === null) {
+          await tx.customFieldValue.deleteMany({
+            where: { taskId: task.id, fieldId: item.field.id },
+          });
+        } else {
+          await tx.customFieldValue.upsert({
+            where: {
+              taskId_fieldId: {
+                taskId: task.id,
+                fieldId: item.field.id,
+              },
+            },
+            create: {
+              taskId: task.id,
+              fieldId: item.field.id,
+              value: item.storedValue,
+            },
+            update: {
+              value: item.storedValue,
+            },
+          });
+        }
+
+        await tx.task.update({
+          where: { id: task.id },
+          data: { version: { increment: 1 } },
+        });
+
+        await ActivityService.log(
+          {
+            workspaceId: task.workspaceId,
+            projectId: task.projectId,
+            taskId: task.id,
+            actor,
+            action: 'task.custom_field_updated',
+            details: {
+              fieldId: item.field.id,
+              fieldName: item.field.name,
+              value: item.storedValue,
+            },
+          },
+          tx
+        );
+
+        results.push({
+          fieldId: item.field.id,
+          fieldName: item.field.name,
+          fieldType: item.field.type as CustomFieldType,
+          value: item.storedValue,
+          displayValue: item.displayValue,
+          isPublicEligible: item.field.isPublicEligible,
+        });
+      }
+      return results;
+    });
   }
 
   /**

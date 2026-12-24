@@ -22,6 +22,10 @@ vi.mock('../src/db/prisma.js', () => ({
     task: {
       findUnique: vi.fn(),
     },
+    integrationGrant: {
+      findMany: vi.fn(),
+      findFirst: vi.fn(),
+    },
   },
 }));
 
@@ -74,9 +78,9 @@ describe('E1.4 - AccessService e Matriz de Autorização (T04)', () => {
         const { workspaceId: ws, userId } = where.workspaceId_userId;
         if (ws !== workspaceId) return null;
 
-        if (userId === viewerActor.id) return { role: 'VIEWER' };
-        if (userId === memberActor.id) return { role: 'MEMBER' };
-        if (userId === adminActor.id) return { role: 'ADMIN' };
+        if (userId === viewerActor.id) return { role: 'VIEWER', status: 'ACTIVE' };
+        if (userId === memberActor.id) return { role: 'MEMBER', status: 'ACTIVE' };
+        if (userId === adminActor.id) return { role: 'ADMIN', status: 'ACTIVE' };
         // superAdminGlobalActor e nonMemberActor não possuem registro em workspace_members
         return null;
       }
@@ -340,6 +344,36 @@ describe('E1.4 - AccessService e Matriz de Autorização (T04)', () => {
       await expect(
         AccessService.getAuthorizedColumn('col-1', adminActor, 'manage_columns', 'proj-1')
       ).rejects.toThrow(NotFoundError);
+    });
+  });
+
+  describe('Escopo de grants de serviço (P4-2, P4-3, P2-1)', () => {
+    const serviceActor: Actor = { type: 'service', id: 'principal-1', name: 'Bot' };
+
+    it('não deve transformar grant de outro projeto ou de outra ferramenta em MEMBER pleno', async () => {
+      (prisma.integrationGrant.findMany as any).mockResolvedValue([
+        { id: 'g1', workspaceId, projectId: 'project-1', tools: ['list_tasks'], mode: 'internal', canShare: false, allowedFields: [] },
+      ]);
+
+      expect((await AccessService.can(serviceActor, 'read_project', { workspaceId, projectId: 'project-2' })).allowed).toBe(false);
+      expect((await AccessService.can(serviceActor, 'create_task', { workspaceId, projectId: 'project-1' })).allowed).toBe(false);
+      expect((await AccessService.can(serviceActor, 'read_project', { workspaceId, projectId: 'project-1' })).allowed).toBe(true);
+    });
+
+    it('deve negar atualização no modo customer_agent mesmo com update_task concedida', async () => {
+      (prisma.integrationGrant.findMany as any).mockResolvedValue([
+        { id: 'g2', workspaceId, projectId: null, tools: ['update_task'], mode: 'customer_agent', canShare: false, allowedFields: [] },
+      ]);
+
+      expect((await AccessService.can(serviceActor, 'edit_task', { workspaceId, projectId: 'project-1' })).allowed).toBe(false);
+    });
+
+    it('deve exigir que todos os campos personalizados escritos estejam no grant aplicável', async () => {
+      (prisma.integrationGrant.findMany as any).mockResolvedValue([
+        { id: 'g3', workspaceId, projectId: 'project-1', tools: ['update_task'], mode: 'internal', canShare: false, allowedFields: ['field-allowed'] },
+      ]);
+      expect((await AccessService.can(serviceActor, 'edit_task', { workspaceId, projectId: 'project-1', fieldIds: ['field-allowed'] })).allowed).toBe(true);
+      expect((await AccessService.can(serviceActor, 'edit_task', { workspaceId, projectId: 'project-1', fieldIds: ['field-allowed', 'field-denied'] })).allowed).toBe(false);
     });
   });
 });

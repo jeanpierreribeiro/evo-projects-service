@@ -33,7 +33,7 @@ describe('T13 & E3.2 - Datas Civis, Fuso do Workspace e Estimativas em Minutos',
       },
       include: {
         members: { where: { status: 'ACTIVE', role: 'ADMIN' } },
-        projects: { include: { columns: true } },
+        projects: { where: { isArchived: false, deletedAt: null, columns: { some: {} } }, orderBy: { createdAt: 'asc' }, include: { columns: true } },
       },
     });
 

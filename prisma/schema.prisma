@@ -54,6 +54,7 @@ model Workspace {
   notifications Notification[]
   tasks       Task[]
   grants      IntegrationGrant[]
+  servicePrincipals ServicePrincipal[]
   shares      TaskShare[]
   labels      Label[]
   attachments Attachment[]
@@ -445,6 +446,8 @@ model UserProjection {
 
 model ServicePrincipal {
   id          String              @id @default(cuid())
+  ownerWorkspaceId String?
+  ownerWorkspace Workspace?       @relation(fields: [ownerWorkspaceId], references: [id], onDelete: SetNull)
   name        String
   description String?
   isActive    Boolean             @default(true)
@@ -453,6 +456,7 @@ model ServicePrincipal {
   createdAt   DateTime            @default(now())
   updatedAt   DateTime            @updatedAt
 
+  @@index([ownerWorkspaceId])
   @@map("service_principals")
 }
 
@@ -480,7 +484,7 @@ model IntegrationGrant {
   projectId     String?
   tools         String[]         @default([]) // Ferramentas autorizadas (ex: ["list_tasks", "create_task"])
   allowedFields String[]         @default([]) // Campos autorizados para escrita
-  mode          String           @default("internal") // internal, customer_support
+  mode          String           @default("internal") // internal, customer_agent
   canShare      Boolean          @default(false)
   expiresAt     DateTime?
   revokedAt     DateTime?
