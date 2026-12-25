@@ -46,26 +46,41 @@ export function markdownToPlainText(value: string): string {
 }
 
 function stripMarkdownLinks(value: string): string {
+  const bracketPairs = new Int32Array(value.length).fill(-1);
+  const parenthesisPairs = new Int32Array(value.length).fill(-1);
+  const bracketStack: number[] = [];
+  const parenthesisStack: number[] = [];
+  for (let index = 0; index < value.length; index++) {
+    if (value[index] === '\\') { index++; continue; }
+    if (value[index] === '[') bracketStack.push(index);
+    else if (value[index] === ']') {
+      const start = bracketStack.pop();
+      if (start !== undefined) bracketPairs[start] = index;
+    } else if (value[index] === '(') parenthesisStack.push(index);
+    else if (value[index] === ')') {
+      const start = parenthesisStack.pop();
+      if (start !== undefined) parenthesisPairs[start] = index;
+    }
+  }
+
   let result = '';
   for (let index = 0; index < value.length;) {
     const image = value.startsWith('![', index);
-    const labelStart = index + (image ? 2 : 1);
+    const bracketStart = index + (image ? 1 : 0);
+    const labelStart = bracketStart + 1;
     if ((!image && value[index] !== '[') || labelStart >= value.length) {
       result += value[index++];
       continue;
     }
-    const labelEnd = value.indexOf('](', labelStart);
-    if (labelEnd < 0) { result += value[index++]; continue; }
-    let depth = 1;
-    let cursor = labelEnd + 2;
-    for (; cursor < value.length && depth > 0; cursor++) {
-      if (value[cursor] === '\\') { cursor++; continue; }
-      if (value[cursor] === '(') depth++;
-      else if (value[cursor] === ')') depth--;
+    const labelEnd = bracketPairs[bracketStart];
+    const destinationStart = labelEnd + 1;
+    const destinationEnd = parenthesisPairs[destinationStart];
+    if (labelEnd < labelStart || value[destinationStart] !== '(' || destinationEnd < 0) {
+      result += value[index++];
+      continue;
     }
-    if (depth !== 0) { result += value[index++]; continue; }
     result += value.slice(labelStart, labelEnd);
-    index = cursor;
+    index = destinationEnd + 1;
   }
   return result;
 }
