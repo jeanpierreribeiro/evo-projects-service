@@ -1562,13 +1562,14 @@ export class TaskService {
     content: string,
     actor: Actor,
     mentionUserIds?: string[],
-    options: { bodyFormat?: 'MARKDOWN'|'HTML'; attachmentIds?: string[] } = {}
+    options: { bodyFormat?: 'MARKDOWN'|'HTML'; attachmentIds?: string[] } = {},
+    externalTx?: Prisma.TransactionClient
   ) {
     const task = await AccessService.getAuthorizedTask(taskId, actor, 'create_comment');
 
     let validMentionIds: string[] = [];
     if (mentionUserIds && mentionUserIds.length > 0) {
-      const activeMembers = await prisma.workspaceMember.findMany({
+      const activeMembers = await (externalTx ?? prisma).workspaceMember.findMany({
         where: {
           workspaceId: task.workspaceId,
           userId: { in: mentionUserIds },
@@ -1581,11 +1582,16 @@ export class TaskService {
     }
 
     const bodyFormat = options.bodyFormat ?? 'MARKDOWN';
+    const attachmentIds = options.attachmentIds ?? [];
     const storedContent = bodyFormat === 'HTML' ? sanitizeRichText(content) : content;
-    if (bodyFormat === 'HTML' && (!storedContent || storedContent.length > 50000 || countVisibleText(storedContent) > 10000 || !hasVisibleText(storedContent))) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
-    if (bodyFormat === 'MARKDOWN' && (!content.trim() || content.length > 10000 || /<\/?[a-z][^>]*>/i.test(content))) throw new ValidationError('Markdown inválido.');
-    const column = await prisma.column.findUnique({ where: { id: task.columnId }, select: { id: true, name: true } });
-    const comment = await withTransaction(async (tx) => {
+    if (bodyFormat === 'HTML' && (storedContent.length > 50000 || countVisibleText(storedContent) > 10000 || (!hasVisibleText(storedContent) && attachmentIds.length === 0))) {
+      throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
+    }
+    if (bodyFormat === 'MARKDOWN' && (!content.trim() || content.length > 10000 || /<\/?[a-z][^>]*>/i.test(content))) {
+      throw new ValidationError('Markdown inválido.');
+    }
+    const column = await (externalTx ?? prisma).column.findUnique({ where: { id: task.columnId }, select: { id: true, name: true } });
+    const execute = async (tx: Prisma.TransactionClient) => {
       const created = await tx.comment.create({
         data: {
           taskId: task.id,
@@ -1603,10 +1609,22 @@ export class TaskService {
       if (options.attachmentIds !== undefined) await TaskService.replaceCommentAttachments(created.id, task.id, options.attachmentIds, actor, tx);
       await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
       await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor, action: 'comment.created', details: { commentId: created.id, mentionsCount: validMentionIds.length } }, tx);
-      return created;
-    });
+      return toCommentDTO(await tx.comment.findUnique({ where: { id: created.id }, include: { mentions: true, attachments: true } }));
+    };
 
-    // Notifica os usuários mencionados (exceto o autor)
+    const result = externalTx ? await execute(externalTx) : await withTransaction(execute);
+    if (!externalTx) {
+      await TaskService.notifyCommentCreated(task, result.id, actor, validMentionIds);
+    }
+    return result;
+  }
+
+  static async notifyCommentCreated(
+    task: { id: string; title: string; workspaceId: string; assigneeId?: string | null },
+    commentId: string,
+    actor: Actor,
+    validMentionIds: string[]
+  ) {
     for (const uid of validMentionIds) {
       if (uid !== actor.id) {
         await NotificationService.create({
@@ -1617,12 +1635,11 @@ export class TaskService {
           title: 'Você foi mencionado em um comentário',
           content: `${(actor as any).name || 'Alguém'} mencionou você na tarefa "${task.title}".`,
           type: 'mention',
-          dedupKey: `task_mention:${comment.id}:${uid}`,
+          dedupKey: `task_mention:${commentId}:${uid}`,
         });
       }
     }
 
-    // Notifica o responsável da tarefa se não for o autor nem mencionado
     if (
       task.assigneeId &&
       task.assigneeId !== actor.id &&
@@ -1636,16 +1653,26 @@ export class TaskService {
         title: 'Novo comentário na tarefa',
         content: `${(actor as any).name || 'Alguém'} comentou na tarefa "${task.title}".`,
         type: 'comment',
-        dedupKey: `task_comment:${comment.id}:${task.assigneeId}`,
+        dedupKey: `task_comment:${commentId}:${task.assigneeId}`,
       });
     }
+  }
 
-    return toCommentDTO(await prisma.comment.findUnique({ where: { id: comment.id }, include: { mentions: true, attachments: true } }));
+  static async getComment(taskId: string, commentId: string, actor: Actor) {
+    const task = await AccessService.getAuthorizedTask(taskId, actor, 'read_task');
+    const comment = await prisma.comment.findFirst({
+      where: { id: commentId, taskId: task.id },
+      include: { mentions: true, attachments: true },
+    });
+    if (!comment) {
+      throw new NotFoundError('Comentário não encontrado.');
+    }
+    return toCommentDTO(comment);
   }
 
   static async updateComment(
     id: string,
-    content: string,
+    content: string | undefined,
     actor: Actor,
     mentionUserIds?: string[],
     options: { bodyFormat?: 'MARKDOWN'|'HTML'; attachmentIds?: string[] } = {}
@@ -1674,15 +1701,23 @@ export class TaskService {
 
     const bodyFormat = options.bodyFormat ?? comment.bodyFormat;
     if (comment.bodyFormat === 'HTML' && options.bodyFormat !== 'HTML') throw new AppError(422, 'BODY_FORMAT_REQUIRED', 'Informe bodyFormat=HTML para editar esta nota.');
-    const storedContent = bodyFormat === 'HTML' ? sanitizeRichText(content) : content;
-    if (bodyFormat === 'HTML' && (!storedContent || storedContent.length > 50000 || countVisibleText(storedContent) > 10000 || !hasVisibleText(storedContent))) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
-    if (bodyFormat === 'MARKDOWN' && (!content.trim() || content.length > 10000 || /<\/?[a-z][^>]*>/i.test(content))) throw new ValidationError('Markdown inválido.');
+    const storedContent = content === undefined
+      ? (bodyFormat === 'HTML' ? sanitizeRichText(comment.content) : comment.content)
+      : (bodyFormat === 'HTML' ? sanitizeRichText(content) : content);
+    if (bodyFormat === 'HTML' && (storedContent.length > 50000 || countVisibleText(storedContent) > 10000)) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
+    if (bodyFormat === 'MARKDOWN' && (!storedContent.trim() || storedContent.length > 10000 || /<\/?[a-z][^>]*>/i.test(storedContent))) throw new ValidationError('Markdown inválido.');
     const activeMembers = mentionUserIds === undefined ? [] : await prisma.workspaceMember.findMany({ where: { workspaceId: comment.task.workspaceId, userId: { in: mentionUserIds }, status: 'ACTIVE' }, select: { userId: true } });
     const validMentionIds = mentionUserIds === undefined ? comment.mentions.map(m => m.userId) : mentionUserIds.filter(uid => activeMembers.some(m => m.userId === uid));
     let newlyAddedMentions: string[] = [];
     await retryTaskProjectChange(() => withTransaction(async (tx) => {
       const lockedTask = await lockTaskParents(tx, comment.task.id);
       await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
+      const currentAttachments = await tx.attachment.findMany({ where: { commentId: id }, select: { id: true } });
+      const currentAttachmentIds = currentAttachments.map((a) => a.id);
+      const effectiveAttachmentIds = options.attachmentIds ?? currentAttachmentIds;
+      if (bodyFormat === 'HTML' && !hasVisibleText(storedContent) && effectiveAttachmentIds.length === 0) {
+        throw new ValidationError('A nota precisa de texto ou anexo.');
+      }
       const currentMentions = await tx.commentMention.findMany({ where: { commentId: id }, select: { userId: true } });
       const existingSet = new Set(currentMentions.map(m => m.userId));
       newlyAddedMentions = validMentionIds.filter(uid => !existingSet.has(uid));
