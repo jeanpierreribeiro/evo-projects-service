@@ -43,6 +43,7 @@ export interface TaskInternalDTO {
   startDate: string | null;
   dueDate: string | null;
   completedAt: string | null;
+  crmContactId?: string | null;
   nextFollowUp?: { id: string; title: string; dueAt: string; assigneeName: string } | null;
   /**
    * Prazo vencido segundo a data civil de "hoje" do workspace.
@@ -283,6 +284,7 @@ export function toTaskInternalDTO(task: any): TaskInternalDTO | null {
         ? task.completedAt
         : task.completedAt.toISOString()
       : null,
+    ...(task.crmLink !== undefined ? { crmContactId: task.crmLink?.crmContactId ?? null } : {}),
     overdue: task.overdue === undefined || task.overdue === null ? undefined : Boolean(task.overdue),
     estimatedMinutes: task.estimatedMinutes ?? (task.estimatedHours != null ? Math.round(task.estimatedHours * 60) : null),
     estimatedHours: task.estimatedMinutes != null ? Number((task.estimatedMinutes / 60).toFixed(2)) : (task.estimatedHours ?? null),

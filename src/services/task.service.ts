@@ -540,13 +540,17 @@ export class TaskService {
         fieldValues: {
           include: { field: true },
         },
+        crmLink: {
+          select: { crmContactId: true },
+        },
       },
     });
 
     const mapped = toTaskInternalDTO(task);
     if (!mapped) return mapped;
     if (authorizationAction === 'mcp_get_task') {
-      return { ...mapped, comments: (mapped.comments ?? []).map((comment: any) => ({
+      const { crmContactId: _crmContactId, ...legacyMapped } = mapped;
+      return { ...legacyMapped, comments: (mapped.comments ?? []).map((comment: any) => ({
         id: comment.id, taskId: comment.taskId, userId: comment.userId, userName: comment.userName,
         userAvatar: comment.userAvatar, content: comment.content, mentions: comment.mentions,
         createdAt: comment.createdAt, updatedAt: comment.updatedAt,
@@ -722,6 +726,7 @@ export class TaskService {
             column: true,
             project: { select: { id: true, name: true, key: true, slug: true, color: true, workspaceId: true } },
             labels: { include: { label: true } },
+            crmLink: { select: { crmContactId: true } },
           },
         });
 
@@ -958,6 +963,7 @@ export class TaskService {
             column: true,
             project: { select: { id: true, name: true, key: true, slug: true, color: true, workspaceId: true } },
             labels: { include: { label: true } },
+            crmLink: { select: { crmContactId: true } },
           },
         });
       }

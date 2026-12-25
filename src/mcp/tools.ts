@@ -403,6 +403,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       // pertencem à API HTTP e não ampliam a projeção de ferramentas.
       const projected = { ...task } as any;
       delete projected.nextFollowUp;
+      delete projected.crmContactId;
       if (Array.isArray(projected.comments)) projected.comments = projected.comments.map((comment: any) => ({
         id: comment.id, taskId: comment.taskId, userId: comment.userId, userName: comment.userName,
         userAvatar: comment.userAvatar, content: comment.content, mentions: comment.mentions,
