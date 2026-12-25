@@ -4,10 +4,10 @@ import { TaskService } from '../services/task.service.js';
 import { TransferService } from '../services/transfer.service.js';
 import { authMiddleware } from '../middlewares/auth.middleware.js';
 import { Priority, RelationType } from '@prisma/client';
-import { GoneError, ValidationError } from '../errors/app-error.js';
+import { AppError, ConflictError, GoneError, ValidationError } from '../errors/app-error.js';
 import { LIMITS } from '../config/limits.js';
 import { IdempotencyService } from '../services/idempotency.service.js';
-import { AccessService } from '../services/access.service.js';
+import { AccessService, retryTaskProjectChange } from '../services/access.service.js';
 import { ActivityService } from '../services/activity.service.js';
 
 const createTaskSchema = z
@@ -87,6 +87,7 @@ const createTimeEntrySchema = z
     description: z.string().max(1000).optional(),
     durationMinutes: z.number().int().positive('Duração em minutos deve ser positiva').max(10000),
     date: z.string().optional(),
+    columnId: z.string().optional(),
   })
   .strict();
 
@@ -100,17 +101,22 @@ const updateTimeEntrySchema = z
 
 const createCommentSchema = z
   .object({
-    content: z.string().min(1, 'Conteúdo do comentário é obrigatório').max(10000),
+    content: z.string().max(50000).optional(),
     mentionUserIds: z.array(z.string()).optional(),
+    bodyFormat: z.enum(['MARKDOWN', 'HTML']).optional(),
+    attachmentIds: z.array(z.string()).optional(),
   })
   .strict();
 
 const updateCommentSchema = z
   .object({
-    content: z.string().min(1, 'Conteúdo do comentário é obrigatório').max(10000),
+    content: z.string().max(50000).optional(),
     mentionUserIds: z.array(z.string()).optional(),
+    bodyFormat: z.enum(['MARKDOWN', 'HTML']).optional(),
+    attachmentIds: z.array(z.string()).optional(),
   })
-  .strict();
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, 'Informe ao menos um campo para atualizar.');
 
 const myTasksQuerySchema = z.object({
   assigneeId: z.string().trim().min(1, 'assigneeId não pode ser vazio').max(200).optional(),
@@ -779,13 +785,59 @@ export async function tasksRoutes(fastify: FastifyInstance) {
         throw new ValidationError(parsed.error.issues[0]?.message || 'Dados inválidos');
       }
 
-      const comment = await TaskService.addComment(
-        taskId,
-        parsed.data.content,
-        actor,
-        parsed.data.mentionUserIds
-      );
-      return reply.status(201).send({ data: comment });
+      const rawKey = request.headers['idempotency-key'];
+      if (Array.isArray(rawKey) || (rawKey !== undefined && (!rawKey.trim() || rawKey.length > 200))) {
+        throw new AppError(400, 'IDEMPOTENCY_KEY_INVALID', 'Idempotency-Key deve ter de 1 a 200 caracteres.');
+      }
+
+      const content = parsed.data.content ?? '';
+      if (!rawKey) {
+        const comment = await TaskService.addComment(
+          taskId,
+          content,
+          actor,
+          parsed.data.mentionUserIds,
+          { bodyFormat: parsed.data.bodyFormat, attachmentIds: parsed.data.attachmentIds }
+        );
+        return reply.status(201).send({ data: comment });
+      }
+
+      const task = await AccessService.getAuthorizedTask(taskId, actor, 'create_comment');
+      const scope = IdempotencyService.buildScopeKey(actor.id, task.workspaceId, `create_comment:${taskId}`, rawKey);
+      try {
+        const result = await retryTaskProjectChange(() =>
+          IdempotencyService.runIdempotent(
+            scope,
+            parsed.data,
+            async (tx) => ({
+              statusCode: 201,
+              result: {
+                data: await TaskService.addComment(
+                  taskId,
+                  content,
+                  actor,
+                  parsed.data.mentionUserIds,
+                  { bodyFormat: parsed.data.bodyFormat, attachmentIds: parsed.data.attachmentIds },
+                  tx
+                ),
+              },
+            }),
+            { redact: (response) => ({ data: { id: (response as any).data.id } }) }
+          )
+        );
+        if (result.fromCache) {
+          const old = result.result.data as any;
+          return reply.status(result.statusCode).send({ data: await TaskService.getComment(taskId, old.id, actor) });
+        }
+        const created = (result.result as any).data;
+        await TaskService.notifyCommentCreated(task, created.id, actor, (created.mentions ?? []).map((m: any) => m.userId));
+        return reply.status(result.statusCode).send(result.result);
+      } catch (error: any) {
+        if (error?.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH') {
+          throw new ConflictError('Chave de repetição usada com corpo diferente.', 'IDEMPOTENCY_KEY_REUSED');
+        }
+        throw error;
+      }
     }
   );
 
@@ -813,7 +865,8 @@ export async function tasksRoutes(fastify: FastifyInstance) {
         id,
         parsed.data.content,
         actor,
-        parsed.data.mentionUserIds
+        parsed.data.mentionUserIds,
+        { bodyFormat: parsed.data.bodyFormat, attachmentIds: parsed.data.attachmentIds }
       );
       return { data: updated };
     }

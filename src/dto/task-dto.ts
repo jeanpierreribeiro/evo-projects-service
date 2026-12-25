@@ -4,6 +4,25 @@
  */
 
 import { formatCivilDate } from '../utils/dates.js';
+import { markdownToPlainText, richTextToPlainText, sanitizeRichText } from '../utils/rich-text.js';
+
+export function toCommentDTO(comment: any) {
+  if (!comment) return comment;
+  const bodyFormat = comment.bodyFormat ?? 'MARKDOWN';
+  const contentHtml = bodyFormat === 'HTML' ? sanitizeRichText(comment.content ?? '') : null;
+  const contentText = bodyFormat === 'HTML' ? richTextToPlainText(contentHtml ?? '') : markdownToPlainText(comment.content ?? '');
+  return {
+    id: comment.id, taskId: comment.taskId, userId: comment.userId, userName: comment.userName,
+    userAvatar: comment.userAvatar ?? null,
+    content: bodyFormat === 'HTML' ? contentText : comment.content,
+    bodyFormat, contentText, contentHtml,
+    mentions: (comment.mentions ?? []).map((m: any) => ({ id: m.id, userId: m.userId, createdAt: new Date(m.createdAt).toISOString() })),
+    editedAt: comment.editedAt ? new Date(comment.editedAt).toISOString() : null,
+    originColumnId: comment.originColumnId ?? null, originColumnName: comment.originColumnName ?? null,
+    createdAt: new Date(comment.createdAt).toISOString(), updatedAt: new Date(comment.updatedAt).toISOString(),
+    attachments: (comment.attachments ?? []).map((a: any) => ({ id: a.id, workspaceId: a.workspaceId, taskId: a.taskId, commentId: a.commentId, followUpId: a.followUpId ?? null, isInternal: Boolean(a.isInternal), filename: a.filename, mimeType: a.mimeType, sizeBytes: a.sizeBytes, hashSha256: a.hashSha256, uploadedById: a.uploadedById, isCommentAttachment: Boolean(a.commentId), createdAt: new Date(a.createdAt).toISOString() })),
+  };
+}
 
 export interface TaskInternalDTO {
   id: string;
@@ -24,6 +43,8 @@ export interface TaskInternalDTO {
   startDate: string | null;
   dueDate: string | null;
   completedAt: string | null;
+  crmContactId?: string | null;
+  nextFollowUp?: { id: string; title: string; dueAt: string; assigneeName: string } | null;
   /**
    * Prazo vencido segundo a data civil de "hoje" do workspace.
    * Opcional: só é devolvido quando a origem calcula o atraso (ex.: Minhas Tarefas)
@@ -263,6 +284,7 @@ export function toTaskInternalDTO(task: any): TaskInternalDTO | null {
         ? task.completedAt
         : task.completedAt.toISOString()
       : null,
+    ...(task.crmLink !== undefined ? { crmContactId: task.crmLink?.crmContactId ?? null } : {}),
     overdue: task.overdue === undefined || task.overdue === null ? undefined : Boolean(task.overdue),
     estimatedMinutes: task.estimatedMinutes ?? (task.estimatedHours != null ? Math.round(task.estimatedHours * 60) : null),
     estimatedHours: task.estimatedMinutes != null ? Number((task.estimatedMinutes / 60).toFixed(2)) : (task.estimatedHours ?? null),
@@ -309,7 +331,7 @@ export function toTaskInternalDTO(task: any): TaskInternalDTO | null {
     relations,
     resources: task.resources,
     timeEntries: task.timeEntries,
-    comments: task.comments,
+    comments: Array.isArray(task.comments) ? task.comments.map(toCommentDTO) : task.comments,
     fieldValues: task.values
       ? task.values.map((v: any) => ({
           fieldId: v.fieldId,

@@ -1,7 +1,33 @@
 import prisma from '../db/prisma.js';
 import { Actor, WorkspaceRoleType } from '../types/auth.js';
-import { ForbiddenError, NotFoundError } from '../errors/app-error.js';
-import { WorkspaceRole } from '@prisma/client';
+import { ConflictError, ForbiddenError, NotFoundError, VersionConflictError } from '../errors/app-error.js';
+import { Prisma, WorkspaceRole } from '@prisma/client';
+
+class TaskProjectChanged extends Error {}
+
+// A transferência pode trocar o projeto entre a leitura e as travas.
+export async function retryTaskProjectChange<T>(action: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!(error instanceof TaskProjectChanged)) throw error;
+    }
+  }
+  throw new VersionConflictError('A tarefa mudou de projeto durante a operação.');
+}
+
+export async function lockTaskParents(tx: Prisma.TransactionClient, taskId: string) {
+  const initial = await tx.task.findUnique({ where: { id: taskId }, select: { workspaceId: true, projectId: true } });
+  if (!initial) throw new NotFoundError('Tarefa não encontrada.');
+  // Ordem comum: workspace, projeto da tarefa, tarefa, item e anexos.
+  await tx.$queryRaw`SELECT "id" FROM "workspaces" WHERE "id" = ${initial.workspaceId} FOR SHARE`;
+  await tx.$queryRaw`SELECT "id" FROM "projects" WHERE "id" = ${initial.projectId} FOR SHARE`;
+  await tx.$queryRaw`SELECT "id" FROM "tasks" WHERE "id" = ${taskId} FOR UPDATE`;
+  const current = await tx.task.findUniqueOrThrow({ where: { id: taskId }, select: { projectId: true, workspaceId: true } });
+  if (current.projectId !== initial.projectId || current.workspaceId !== initial.workspaceId) throw new TaskProjectChanged();
+  return current;
+}
 
 export interface AccessCheckContext {
   workspaceId: string;
@@ -203,6 +229,7 @@ export class AccessService {
       'create_resource',
       'delete_resource',
       'create_comment',
+      'create_follow_up',
       'create_time_entry',
       'share_task',
       'transfer_task',
@@ -443,7 +470,14 @@ export class AccessService {
       throw new NotFoundError('Tarefa não pertence ao projeto informado.');
     }
 
-    // Se o workspace ou o projeto pai foi excluído logicamente, a tarefa fica invisível
+    const readOnlyActions = [
+      'read_task',
+      'read_internal_comments',
+      'read_operational_history',
+      'restore_task',
+    ];
+
+    // Exclusão lógica mantém o 404 legado; arquivamento continua sendo somente leitura (403).
     if (task.project?.workspace?.deletedAt || task.project?.deletedAt) {
       throw new NotFoundError('Tarefa não encontrada.');
     }
@@ -453,26 +487,17 @@ export class AccessService {
       throw new NotFoundError('Tarefa não encontrada.');
     }
 
-    const readOnlyActions = [
-      'read_task',
-      'read_internal_comments',
-      'read_operational_history',
-      'restore_task',
-    ];
-
     // Se o workspace ou o projeto pai estiver arquivado
     const isParentArchived = Boolean(
       task.project?.workspace?.isArchived || task.project?.isArchived
     );
     if (isParentArchived && !readOnlyActions.includes(action)) {
-      throw new ForbiddenError(
-        'O container da tarefa está arquivado e em modo somente leitura.'
-      );
+      throw new ForbiddenError('Tarefa ou projeto encerrado.');
     }
 
     // Se a tarefa em si estiver arquivada
     if (task.isArchived && !readOnlyActions.includes(action)) {
-      throw new ForbiddenError('A tarefa está arquivada e em modo somente leitura.');
+      throw new ForbiddenError('Tarefa encerrada.');
     }
 
     const role = await this.assertCan(actor, action, {

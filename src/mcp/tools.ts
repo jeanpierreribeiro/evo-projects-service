@@ -339,7 +339,10 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
           limit: args.limit,
         });
 
-        return { tasks: result.data, pagination: result.pagination };
+        return {
+        tasks: result.data.map(({ nextFollowUp: _nextFollowUp, ...task }: any) => task),
+        pagination: result.pagination,
+      };
       }
 
       if (!args.projectId) {
@@ -353,7 +356,10 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
         cursor: args.cursor,
         limit: args.limit,
       }, actor.type === 'service' ? 'mcp_list_tasks' : 'read_project');
-      return { tasks: result.data, pagination: result.pagination };
+      return {
+        tasks: result.data.map(({ nextFollowUp: _nextFollowUp, ...task }: any) => task),
+        pagination: result.pagination,
+      };
     }
 
     case 'get_task': {
@@ -393,7 +399,20 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       const task = await TaskService.getTask(args.taskId, actor,
         actor.type === 'service' ? 'mcp_get_task' : 'read_task');
       if (!task) throw new NotFoundError(`Tarefa ${args.taskId} não encontrada.`);
-      return { task };
+      // MCP mantém o contrato anterior: os campos adicionados para follow-ups e notas ricas
+      // pertencem à API HTTP e não ampliam a projeção de ferramentas.
+      const projected = { ...task } as any;
+      delete projected.nextFollowUp;
+      delete projected.crmContactId;
+      if (Array.isArray(projected.comments)) projected.comments = projected.comments.map((comment: any) => ({
+        id: comment.id, taskId: comment.taskId, userId: comment.userId, userName: comment.userName,
+        userAvatar: comment.userAvatar, content: comment.content, mentions: comment.mentions,
+        createdAt: comment.createdAt, updatedAt: comment.updatedAt,
+      }));
+      if (Array.isArray(projected.timeEntries)) projected.timeEntries = projected.timeEntries.map((entry: any) => {
+        const { columnId, columnName, followUpId, ...legacy } = entry; return legacy;
+      });
+      return { task: projected };
     }
 
     case 'create_task': {
