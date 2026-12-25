@@ -52,10 +52,14 @@ export async function attachmentsRoutes(fastify: FastifyInstance) {
         throw error;
       }
       const commentId = (fileData.fields.commentId as any)?.value;
+      const followUpId = (fileData.fields.followUpId as any)?.value;
+      const isInternal = String((fileData.fields.isInternal as any)?.value ?? '').toLowerCase() === 'true';
 
       const attachment = await AttachmentService.uploadAttachment({
         taskId,
         commentId,
+        followUpId,
+        isInternal,
         filename: fileData.filename,
         buffer,
         actor,

@@ -6,7 +6,7 @@ import { getStorageProvider } from '../storage/index.js';
 import { validateFileBuffer } from '../utils/file-validator.js';
 import { LIMITS } from '../config/limits.js';
 import { Actor } from '../types/auth.js';
-import { NotFoundError, ValidationError, ForbiddenError } from '../errors/app-error.js';
+import { AppError, NotFoundError, ValidationError, ForbiddenError } from '../errors/app-error.js';
 import { hashToken } from '../share/crypto.js';
 import { withTransaction } from '../db/tx.js';
 import { ShareService } from './share.service.js';
@@ -16,6 +16,8 @@ export interface AttachmentDTO {
   workspaceId: string;
   taskId: string;
   commentId: string | null;
+  followUpId: string | null;
+  isInternal: boolean;
   filename: string;
   mimeType: string;
   sizeBytes: number;
@@ -31,6 +33,8 @@ export function toAttachmentDTO(att: any): AttachmentDTO {
     workspaceId: att.workspaceId,
     taskId: att.taskId,
     commentId: att.commentId,
+    followUpId: att.followUpId ?? null,
+    isInternal: Boolean(att.isInternal || att.commentId || att.followUpId),
     filename: att.filename,
     mimeType: att.mimeType,
     sizeBytes: att.sizeBytes,
@@ -48,19 +52,20 @@ export class AttachmentService {
   static async uploadAttachment(params: {
     taskId: string;
     commentId?: string;
+    followUpId?: string;
+    isInternal?: boolean;
     filename: string;
     buffer: Buffer;
     actor: Actor;
   }): Promise<AttachmentDTO> {
-    const { taskId, commentId, filename, buffer, actor } = params;
+    const { taskId, commentId, followUpId, filename, buffer, actor } = params;
+    if (commentId && followUpId) throw new ValidationError('Anexo não pode pertencer a nota e atividade ao mesmo tempo.');
 
     const task = await AccessService.getAuthorizedTask(taskId, actor, 'create_resource');
 
     // Validação de limite por arquivo (20 MiB)
     if (buffer.length > LIMITS.ATTACHMENT_MAX_SIZE_BYTES) {
-      throw new ValidationError(
-        `Arquivo excede o limite máximo permitido de 20 MiB (${LIMITS.ATTACHMENT_MAX_SIZE_BYTES} bytes).`
-      );
+      throw new ValidationError(`Arquivo excede o limite máximo permitido de 20 MiB (${LIMITS.ATTACHMENT_MAX_SIZE_BYTES} bytes).`);
     }
 
     // Validação de cota do workspace (10 GiB)
@@ -81,6 +86,10 @@ export class AttachmentService {
         throw new ValidationError('Comentário informado não pertence a esta tarefa.');
       }
     }
+    if (followUpId) {
+      const item = await prisma.taskFollowUp.findFirst({ where: { id: followUpId, taskId, deletedAt: null }, select: { id: true } });
+      if (!item) throw new ValidationError('Atividade informada não pertence a esta tarefa.');
+    }
 
     // Validação de bytes e extensão real
     const validated = validateFileBuffer(buffer, filename);
@@ -95,11 +104,30 @@ export class AttachmentService {
     let attachment;
     try {
       attachment = await withTransaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "tasks" WHERE "id" = ${task.id} FOR UPDATE`;
+        if (commentId) {
+          const row = await tx.comment.findFirst({ where: { id: commentId, taskId }, select: { userId: true } });
+          const member = await AccessService.getMembership(task.workspaceId, actor);
+          if (!row || (row.userId !== actor.id && member?.role !== 'ADMIN')) throw new ValidationError('Comentário não pode receber este anexo.');
+          await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${commentId} FOR UPDATE`;
+          const count = await tx.attachment.count({ where: { commentId } });
+          if (count >= 10) throw new ValidationError('Uma nota aceita no máximo 10 anexos.');
+        }
+        if (followUpId) {
+          await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${followUpId} FOR UPDATE`;
+          const row = await tx.taskFollowUp.findFirst({ where: { id: followUpId, taskId, deletedAt: null }, select: { createdById: true, assigneeId: true } });
+          const member = await AccessService.getMembership(task.workspaceId, actor);
+          if (!row || (row.createdById !== actor.id && row.assigneeId !== actor.id && member?.role !== 'ADMIN')) throw new ValidationError('Atividade não pode receber este anexo.');
+          const count = await tx.attachment.count({ where: { followUpId } });
+          if (count >= 10) throw new ValidationError('Uma atividade aceita no máximo 10 anexos.');
+        }
         const created = await tx.attachment.create({
           data: {
             workspaceId: task.workspaceId,
             taskId: task.id,
             commentId: commentId || null,
+            followUpId: followUpId || null,
+            isInternal: Boolean(params.isInternal || commentId || followUpId),
             storageKey,
             filename: validated.sanitizedFilename,
             mimeType: validated.mimeType,
@@ -111,7 +139,7 @@ export class AttachmentService {
         await ActivityService.log({
           workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor,
           action: 'attachment.uploaded',
-          details: { attachmentId: created.id, filename: created.filename, sizeBytes: created.sizeBytes,
+          details: { attachmentId: created.id, ...(created.isInternal ? {} : { filename: created.filename }), sizeBytes: created.sizeBytes,
             mimeType: created.mimeType, isCommentAttachment: Boolean(commentId) },
         }, tx);
         await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
@@ -149,6 +177,14 @@ export class AttachmentService {
 
     // Verifica se o ator tem permissão de leitura na tarefa associada
     await AccessService.getAuthorizedTask(attachment.taskId, actor, 'read_task');
+    if (attachment.isInternal && !attachment.commentId && !attachment.followUpId) {
+      const membership = await AccessService.getMembership(attachment.workspaceId, actor);
+      if (attachment.uploadedById !== actor.id && membership?.role !== 'ADMIN') throw new NotFoundError('Anexo não encontrado.');
+    }
+    if (attachment.followUpId) {
+      const followUp = await prisma.taskFollowUp.findUnique({ where: { id: attachment.followUpId }, select: { deletedAt: true } });
+      if (!followUp || followUp.deletedAt) throw new NotFoundError('Anexo não encontrado.');
+    }
 
     const fileResult = await getStorageProvider().get(attachment.storageKey);
     if (!fileResult) {
@@ -213,7 +249,7 @@ export class AttachmentService {
     }
 
     // Invariante de Segurança: anexos de comentários NUNCA são públicos
-    if (attachment.commentId) {
+    if (attachment.isInternal || attachment.commentId || attachment.followUpId) {
       throw new ForbiddenError('Anexos de comentários são estritamente internos e confidenciais.');
     }
 
@@ -265,7 +301,7 @@ export class AttachmentService {
         await ActivityService.log({
           workspaceId: attachment.workspaceId, projectId: attachment.task.projectId,
           taskId: attachment.taskId, actor, action: 'attachment.deleted',
-          details: { attachmentId, filename: attachment.filename },
+          details: { attachmentId, ...(attachment.isInternal ? {} : { filename: attachment.filename }) },
         }, tx);
         await tx.task.update({ where: { id: attachment.taskId }, data: { version: { increment: 1 } } });
       });
@@ -286,9 +322,18 @@ export class AttachmentService {
     actor: Actor
   ): Promise<AttachmentDTO[]> {
     const task = await AccessService.getAuthorizedTask(taskId, actor, 'read_task');
+    const membership = await AccessService.getMembership(task.workspaceId, actor);
 
     const attachments = await prisma.attachment.findMany({
-      where: { taskId: task.id },
+      where: {
+        taskId: task.id,
+        AND: [{ OR: [
+          { isInternal: false },
+          { commentId: { not: null } },
+          ...(membership?.role === 'ADMIN' ? [{ isInternal: true, commentId: null, followUpId: null }] : []),
+          { uploadedById: actor.id },
+        ] }, { OR: [{ followUpId: null }, { followUp: { is: { deletedAt: null } } }] }],
+      },
       orderBy: { createdAt: 'desc' },
     });
 

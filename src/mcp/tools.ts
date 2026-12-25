@@ -393,7 +393,20 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       const task = await TaskService.getTask(args.taskId, actor,
         actor.type === 'service' ? 'mcp_get_task' : 'read_task');
       if (!task) throw new NotFoundError(`Tarefa ${args.taskId} não encontrada.`);
-      return { task };
+      // MCP mantém o contrato anterior: os campos adicionados para follow-ups e notas ricas
+      // pertencem à API HTTP e não ampliam a projeção de ferramentas.
+      const projected = { ...task } as any;
+      delete projected.nextFollowUp;
+      if (Array.isArray(projected.comments)) projected.comments = projected.comments.map((comment: any) => {
+        const { bodyFormat, contentText, contentHtml, ...legacy } = comment;
+        return { ...legacy, attachments: Array.isArray(legacy.attachments) ? legacy.attachments.map((a: any) => {
+          const { followUpId, isInternal, ...oldAttachment } = a; return oldAttachment;
+        }) : legacy.attachments };
+      });
+      if (Array.isArray(projected.timeEntries)) projected.timeEntries = projected.timeEntries.map((entry: any) => {
+        const { followUpId, ...legacy } = entry; return legacy;
+      });
+      return { task: projected };
     }
 
     case 'create_task': {

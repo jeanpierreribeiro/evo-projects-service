@@ -18,6 +18,7 @@ import { attachmentsRoutes } from './routes/attachments.routes.js';
 import { crmLinksRoutes } from './routes/crm-links.routes.js';
 import { publicShareRoutes } from './routes/public-shares.routes.js';
 import { publicRoutes } from './routes/public.routes.js';
+import { followUpsRoutes } from './routes/follow-ups.routes.js';
 import { mcpRoutes } from './routes/mcp.routes.js';
 import { errorHandler } from './errors/error-handler.js';
 import prisma from './db/prisma.js';
@@ -93,7 +94,7 @@ export function buildApp() {
   // Enable Multipart para upload seguro de anexos com streaming (E3.7-b / E3.7-f)
   app.register(multipart, {
     limits: {
-      fileSize: 25 * 1024 * 1024, // 25 MiB permitidos no multipart para acomodar margem de metadados
+      fileSize: 20 * 1024 * 1024,
       files: 1,
     },
   });
@@ -173,6 +174,7 @@ export function buildApp() {
       api.register(projectsRoutes);
       api.register(columnsRoutes);
       api.register(tasksRoutes);
+      api.register(followUpsRoutes);
       api.register(labelsRoutes);
       api.register(customFieldsRoutes);
       api.register(attachmentsRoutes);

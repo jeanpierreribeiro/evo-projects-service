@@ -163,6 +163,8 @@ export class ShareService {
           id: { in: selectedAttachmentIds },
           taskId: task.id,
           commentId: null,
+          followUpId: null,
+          isInternal: false,
         },
         select: { id: true },
       });
@@ -396,6 +398,8 @@ export class ShareService {
           id: { in: selectedAttachmentIds },
           taskId: task.id,
           commentId: null,
+          followUpId: null,
+          isInternal: false,
         },
         select: { id: true },
       });

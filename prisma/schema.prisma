@@ -34,6 +34,15 @@ enum ApprovalStatus {
   CHANGES_REQUESTED
 }
 
+enum CommentBodyFormat {
+  MARKDOWN
+  HTML
+}
+
+enum FollowUpBodyFormat {
+  HTML
+}
+
 model Workspace {
   id          String            @id @default(cuid())
   name        String
@@ -58,6 +67,7 @@ model Workspace {
   shares      TaskShare[]
   labels      Label[]
   attachments Attachment[]
+  followUps TaskFollowUp[]
   contactLinks WorkspaceContactLink[]
   inboxRoutes  WorkspaceInboxRoute[]
   conversationContexts ConversationProjectContext[]
@@ -195,6 +205,7 @@ model Task {
   resources        TaskResource[]
   timeEntries      TimeEntry[]
   comments         Comment[]
+  followUps        TaskFollowUp[]
   activities       Activity[]
   notifications    Notification[]
   fieldValues      CustomFieldValue[]
@@ -297,10 +308,13 @@ model TimeEntry {
   description     String?
   durationMinutes Int      @default(0)
   date            DateTime @default(now())
+  columnId        String?
+  columnName      String?
   createdAt       DateTime @default(now())
 
   @@index([taskId])
   @@index([userId])
+  @@index([columnId])
   @@map("time_entries")
 }
 
@@ -312,6 +326,10 @@ model Comment {
   userName   String
   userAvatar String?
   content    String           // Markdown with @mentions
+  bodyFormat CommentBodyFormat @default(MARKDOWN)
+  editedAt   DateTime?
+  originColumnId String?
+  originColumnName String?
   mentions   CommentMention[]
   attachments Attachment[]
   createdAt  DateTime         @default(now())
@@ -319,6 +337,37 @@ model Comment {
 
   @@index([taskId])
   @@map("comments")
+}
+
+model TaskFollowUp {
+  id              String   @id @default(cuid())
+  workspaceId     String
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  taskId          String
+  task            Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  originColumnId  String?
+  originColumnName String?
+  title           String
+  body            String?
+  bodyFormat      FollowUpBodyFormat @default(HTML)
+  dueAt           DateTime
+  assigneeId      String
+  assigneeName    String
+  createdById     String
+  createdByName   String
+  completedAt     DateTime?
+  completedById   String?
+  completedByName String?
+  deletedAt       DateTime?
+  version         Int      @default(1)
+  attachments     Attachment[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([taskId, deletedAt, completedAt, dueAt])
+  @@index([assigneeId, deletedAt, completedAt, dueAt])
+  @@index([workspaceId, dueAt, id])
+  @@map("task_follow_ups")
 }
 
 model CommentMention {
@@ -592,6 +641,9 @@ model Attachment {
   task             Task                  @relation(fields: [taskId], references: [id], onDelete: Cascade)
   commentId        String?
   comment          Comment?              @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  followUpId       String?
+  followUp         TaskFollowUp?          @relation(fields: [followUpId], references: [id], onDelete: SetNull)
+  isInternal       Boolean               @default(false)
   storageKey       String                @unique
   filename         String
   mimeType         String
@@ -605,6 +657,7 @@ model Attachment {
   @@index([workspaceId])
   @@index([taskId])
   @@index([commentId])
+  @@index([followUpId])
   @@index([uploadedById])
   @@map("attachments")
 }

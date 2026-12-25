@@ -136,7 +136,7 @@ export function buildPublicCard(task: any, options: BuildPublicCardOptions = {})
   if (showAttachments && Array.isArray(task.attachments)) {
     const selectedSet = new Set(selectedAttachmentIds);
     attachments = task.attachments
-      .filter((a: any) => selectedSet.has(a.id) && !a.commentId) // Invariante: comentários são sempre internos
+      .filter((a: any) => selectedSet.has(a.id) && !a.commentId && !a.followUpId && !a.isInternal) // Anexos internos nunca são públicos.
       .map((a: any) => ({
         id: a.id,
         filename: a.filename,
@@ -187,8 +187,11 @@ export function buildPublicCard(task: any, options: BuildPublicCardOptions = {})
   // 5. Descrição sanitizada com imagens reescritas (E3.7-d)
   let safeDescription: string | null = null;
   if (showDescription && task.description) {
+    const currentlyPublicAttachmentIds = Array.isArray(task.attachments)
+      ? task.attachments.filter((a: any) => !a.commentId && !a.followUpId && !a.isInternal && selectedAttachmentIds.includes(a.id)).map((a: any) => a.id)
+      : [];
     safeDescription = sanitizeAndRewriteMarkdown(task.description, {
-      selectedAttachmentIds,
+      selectedAttachmentIds: currentlyPublicAttachmentIds,
       shareToken,
     });
   }

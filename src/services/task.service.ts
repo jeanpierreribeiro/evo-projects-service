@@ -6,7 +6,7 @@ import { AccessService } from './access.service.js';
 import { ShareService } from './share.service.js';
 import { WorkspaceService } from './workspace.service.js';
 import { Actor } from '../types/auth.js';
-import { NotFoundError, ValidationError, VersionConflictError, ConflictError } from '../errors/app-error.js';
+import { AppError, NotFoundError, ValidationError, VersionConflictError, ConflictError } from '../errors/app-error.js';
 import {
   toTaskInternalDTO,
   toTaskInternalListDTO,
@@ -15,13 +15,17 @@ import {
   toTaskCustomerAgentDTO,
   toTaskCustomerAgentListDTO,
   TaskCustomerAgentDTO,
+  toCommentDTO,
 } from '../dto/task-dto.js';
+import { sanitizeRichText, countVisibleText, hasVisibleText } from '../utils/rich-text.js';
+import { getStorageProvider } from '../storage/index.js';
 import { parsePaginationParams, buildCursorResponse, PaginationResult } from '../utils/pagination.js';
 import { parseCivilDate, formatCivilDate, isOverdueCivil } from '../utils/dates.js';
 import { withProjectLock, withColumnsLock, withTransaction } from '../db/tx.js';
 import { wouldCreateBlockCycle } from '../utils/cycles.js';
 import { fireTaskColumnChange, fireTaskEvent } from '../ritmo/task-events.js';
 import { notifyHelperCardEntered, CardEnteredTriggerPayload } from './helpers-trigger.service.js';
+import { FollowUpService } from './follow-up.service.js';
 
 function normalizeTaskTags(tags: string[]): string[] {
   const seen = new Set<string>();
@@ -154,7 +158,9 @@ export class TaskService {
       })
     );
 
-    return buildCursorResponse(mappedTasks, limit);
+    const page = buildCursorResponse(mappedTasks, limit);
+    const next = await FollowUpService.nextByTask(page.data.map((t) => t.id));
+    return { ...page, data: page.data.map((t) => ({ ...t, nextFollowUp: next.get(t.id) ?? null })) };
   }
 
   static async listMyTasks(
@@ -237,7 +243,9 @@ export class TaskService {
       overdue: isOverdueCivil(formatCivilDate(task.dueDate), timezone),
     }));
 
-    return buildCursorResponse(toTaskInternalListDTO(tasksWithOverdue), limit);
+    const page = buildCursorResponse(toTaskInternalListDTO(tasksWithOverdue), limit);
+    const next = await FollowUpService.nextByTask(page.data.map((t) => t.id));
+    return { ...page, data: page.data.map((t) => ({ ...t, nextFollowUp: next.get(t.id) ?? null })) };
   }
 
   static async createTask(
@@ -458,7 +466,10 @@ export class TaskService {
 
     if (!transactionClient) await this.publishCreatedTaskSideEffects(task, actor);
 
-    return toTaskInternalDTO(task);
+    const mapped = toTaskInternalDTO(task);
+    if (!mapped) return mapped;
+    const next = await FollowUpService.nextByTask([task.id]);
+    return { ...mapped, nextFollowUp: next.get(task.id) ?? null };
   }
 
   /** Executa integrações e notificações somente depois que a criação foi confirmada. */
@@ -524,6 +535,7 @@ export class TaskService {
         },
         comments: {
           orderBy: { createdAt: 'asc' },
+          include: { mentions: true, attachments: true },
         },
         fieldValues: {
           include: { field: true },
@@ -531,7 +543,17 @@ export class TaskService {
       },
     });
 
-    return toTaskInternalDTO(task);
+    const mapped = toTaskInternalDTO(task);
+    if (!mapped) return mapped;
+    if (authorizationAction === 'mcp_get_task') {
+      return { ...mapped, comments: (mapped.comments ?? []).map((comment: any) => ({
+        id: comment.id, taskId: comment.taskId, userId: comment.userId, userName: comment.userName,
+        userAvatar: comment.userAvatar, content: comment.content, mentions: comment.mentions,
+        createdAt: comment.createdAt, updatedAt: comment.updatedAt,
+      })) };
+    }
+    const next = await FollowUpService.nextByTask([task!.id]);
+    return { ...mapped, nextFollowUp: next.get(task!.id) ?? null };
   }
 
   static async updateTask(
@@ -1369,7 +1391,7 @@ export class TaskService {
   // --- Time Entries (E3.8-c / T04 / T13) ---
   static async addTimeEntry(
     taskId: string,
-    data: { description?: string; durationMinutes: number; date?: string },
+    data: { description?: string; durationMinutes: number; date?: string; columnId?: string },
     actor: Actor
   ) {
     const task = await AccessService.getAuthorizedTask(taskId, actor, 'create_time_entry');
@@ -1379,6 +1401,8 @@ export class TaskService {
     }
 
     const workDate = data.date ? parseCivilDate(data.date)! : new Date();
+    const column = data.columnId ? await prisma.column.findFirst({ where: { id: data.columnId, projectId: task.projectId }, select: { id: true, name: true } }) : null;
+    if (data.columnId && !column) throw new ValidationError('Etapa não pertence ao projeto da tarefa.');
 
     const entry = await prisma.timeEntry.create({
       data: {
@@ -1388,6 +1412,8 @@ export class TaskService {
         description: data.description ? data.description.trim() : null,
         durationMinutes: data.durationMinutes,
         date: workDate,
+        columnId: column?.id ?? null,
+        columnName: column?.name ?? null,
       },
     });
 
@@ -1526,7 +1552,8 @@ export class TaskService {
     taskId: string,
     content: string,
     actor: Actor,
-    mentionUserIds?: string[]
+    mentionUserIds?: string[],
+    options: { bodyFormat?: 'MARKDOWN'|'HTML'; attachmentIds?: string[] } = {}
   ) {
     const task = await AccessService.getAuthorizedTask(taskId, actor, 'create_comment');
 
@@ -1544,23 +1571,30 @@ export class TaskService {
       validMentionIds = mentionUserIds.filter((id) => activeSet.has(id));
     }
 
-    const comment = await prisma.comment.create({
-      data: {
-        taskId: task.id,
-        userId: actor.id,
-        userName: (actor as any).name || 'Usuário',
-        userAvatar: (actor as any).avatarUrl,
-        content,
-        mentions:
-          validMentionIds.length > 0
-            ? {
-                create: validMentionIds.map((uid) => ({ userId: uid })),
-              }
-            : undefined,
-      },
-      include: {
-        mentions: true,
-      },
+    const bodyFormat = options.bodyFormat ?? 'MARKDOWN';
+    const storedContent = bodyFormat === 'HTML' ? sanitizeRichText(content) : content;
+    if (bodyFormat === 'HTML' && (!storedContent || storedContent.length > 50000 || countVisibleText(storedContent) > 10000 || !hasVisibleText(storedContent))) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
+    if (bodyFormat === 'MARKDOWN' && (!content.trim() || content.length > 10000 || /<\/?[a-z][^>]*>/i.test(content))) throw new ValidationError('Markdown inválido.');
+    const column = await prisma.column.findUnique({ where: { id: task.columnId }, select: { id: true, name: true } });
+    const comment = await withTransaction(async (tx) => {
+      const created = await tx.comment.create({
+        data: {
+          taskId: task.id,
+          userId: actor.id,
+          userName: (actor as any).name || 'Usuário',
+          userAvatar: (actor as any).avatarUrl,
+          content: storedContent,
+          bodyFormat,
+          originColumnId: column?.id ?? null,
+          originColumnName: column?.name ?? null,
+          mentions: validMentionIds.length > 0 ? { create: validMentionIds.map((uid) => ({ userId: uid })) } : undefined,
+        },
+        include: { mentions: true, attachments: true },
+      });
+      if (options.attachmentIds !== undefined) await TaskService.replaceCommentAttachments(created.id, task.id, options.attachmentIds, actor, tx);
+      await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor, action: 'comment.created', details: { commentId: created.id, mentionsCount: validMentionIds.length } }, tx);
+      return created;
     });
 
     // Notifica os usuários mencionados (exceto o autor)
@@ -1597,25 +1631,15 @@ export class TaskService {
       });
     }
 
-    await ActivityService.log({
-      workspaceId: task.workspaceId,
-      projectId: task.projectId,
-      taskId: task.id,
-      actor,
-      action: 'comment.created',
-      details: { commentId: comment.id, mentionsCount: validMentionIds.length },
-    });
-
-    await TaskService.incrementTaskVersion(task.id);
-
-    return comment;
+    return toCommentDTO(await prisma.comment.findUnique({ where: { id: comment.id }, include: { mentions: true, attachments: true } }));
   }
 
   static async updateComment(
     id: string,
     content: string,
     actor: Actor,
-    mentionUserIds?: string[]
+    mentionUserIds?: string[],
+    options: { bodyFormat?: 'MARKDOWN'|'HTML'; attachmentIds?: string[] } = {}
   ) {
     const comment = await prisma.comment.findUnique({
       where: { id },
@@ -1639,74 +1663,36 @@ export class TaskService {
       authorId: comment.userId,
     });
 
+    const bodyFormat = options.bodyFormat ?? comment.bodyFormat;
+    if (comment.bodyFormat === 'HTML' && options.bodyFormat !== 'HTML') throw new AppError(422, 'BODY_FORMAT_REQUIRED', 'Informe bodyFormat=HTML para editar esta nota.');
+    const storedContent = bodyFormat === 'HTML' ? sanitizeRichText(content) : content;
+    if (bodyFormat === 'HTML' && (!storedContent || storedContent.length > 50000 || countVisibleText(storedContent) > 10000 || !hasVisibleText(storedContent))) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
+    if (bodyFormat === 'MARKDOWN' && (!content.trim() || content.length > 10000 || /<\/?[a-z][^>]*>/i.test(content))) throw new ValidationError('Markdown inválido.');
+    const activeMembers = mentionUserIds === undefined ? [] : await prisma.workspaceMember.findMany({ where: { workspaceId: comment.task.workspaceId, userId: { in: mentionUserIds }, status: 'ACTIVE' }, select: { userId: true } });
+    const validMentionIds = mentionUserIds === undefined ? comment.mentions.map(m => m.userId) : mentionUserIds.filter(uid => activeMembers.some(m => m.userId === uid));
     let newlyAddedMentions: string[] = [];
-
-    if (mentionUserIds !== undefined) {
-      const activeMembers = await prisma.workspaceMember.findMany({
-        where: {
-          workspaceId: comment.task.workspaceId,
-          userId: { in: mentionUserIds },
-          status: 'ACTIVE',
-        },
-        select: { userId: true },
-      });
-      const activeSet = new Set(activeMembers.map((m) => m.userId));
-      const validMentionIds = mentionUserIds.filter((uid) => activeSet.has(uid));
-
-      const existingSet = new Set(comment.mentions.map((m) => m.userId));
-      newlyAddedMentions = validMentionIds.filter((uid) => !existingSet.has(uid));
-
-      // Remove menções desmarcadas
-      await prisma.commentMention.deleteMany({
-        where: {
-          commentId: id,
-          userId: { notIn: validMentionIds },
-        },
-      });
-
-      // Insere novas menções
-      if (newlyAddedMentions.length > 0) {
-        await prisma.commentMention.createMany({
-          data: newlyAddedMentions.map((uid) => ({ commentId: id, userId: uid })),
-          skipDuplicates: true,
-        });
+    await withTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
+      const currentMentions = await tx.commentMention.findMany({ where: { commentId: id }, select: { userId: true } });
+      const existingSet = new Set(currentMentions.map(m => m.userId));
+      newlyAddedMentions = validMentionIds.filter(uid => !existingSet.has(uid));
+      if (mentionUserIds !== undefined) {
+        await tx.commentMention.deleteMany({ where: { commentId: id, userId: { notIn: validMentionIds } } });
+        if (newlyAddedMentions.length) await tx.commentMention.createMany({ data: newlyAddedMentions.map(userId => ({ commentId: id, userId })), skipDuplicates: true });
       }
-
-      // Notifica ESTRITAMENTE as novas menções adicionadas nesta edição (E3.6-c)
-      for (const uid of newlyAddedMentions) {
-        if (uid !== actor.id) {
-          await NotificationService.create({
-            workspaceId: comment.task.workspaceId,
-            userId: uid,
-            taskId: comment.task.id,
-            actorId: actor.id,
-            title: 'Você foi mencionado em um comentário',
-            content: `${(actor as any).name || 'Alguém'} mencionou você na tarefa "${comment.task.title}".`,
-            type: 'mention',
-            dedupKey: `task_mention:${id}:${uid}`,
-          });
-        }
-      }
-    }
-
-    const updated = await prisma.comment.update({
-      where: { id },
-      data: { content },
-      include: { mentions: true },
+      await tx.comment.update({ where: { id }, data: { content: storedContent, bodyFormat, editedAt: new Date() } });
+      if (options.attachmentIds !== undefined) await TaskService.replaceCommentAttachments(id, comment.task.id, options.attachmentIds, actor, tx);
+      await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: comment.task.projectId, taskId: comment.task.id, actor, action: 'comment.updated', details: { commentId: id, newlyAddedMentionsCount: newlyAddedMentions.length } }, tx);
     });
 
-    await ActivityService.log({
-      workspaceId: comment.task.workspaceId,
-      projectId: comment.task.projectId,
-      taskId: comment.task.id,
-      actor,
-      action: 'comment.updated',
-      details: { commentId: id, newlyAddedMentionsCount: newlyAddedMentions.length },
+    for (const uid of newlyAddedMentions) if (uid !== actor.id) await NotificationService.create({
+      workspaceId: comment.task.workspaceId, userId: uid, taskId: comment.task.id, actorId: actor.id,
+      title: 'Você foi mencionado em um comentário', content: `${(actor as any).name || 'Alguém'} mencionou você na tarefa "${comment.task.title}".`,
+      type: 'mention', dedupKey: `task_mention:${id}:${uid}`,
     });
 
-    await TaskService.incrementTaskVersion(comment.task.id);
-
-    return updated;
+    return toCommentDTO(await prisma.comment.findUnique({ where: { id }, include: { mentions: true, attachments: true } }));
   }
 
   static async deleteComment(id: string, actor: Actor) {
@@ -1724,13 +1710,17 @@ export class TaskService {
       authorId: comment.userId,
     });
 
-    const deleted = await prisma.$transaction(async (tx) => {
+    const { deleted, blobKeys } = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
+      const blobKeys = await tx.attachment.findMany({ where: { commentId: id }, select: { storageKey: true } });
       const removed = await tx.comment.delete({ where: { id } });
       await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
       await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: comment.task.projectId,
         taskId: comment.task.id, actor, action: 'comment.deleted', details: { commentId: id } }, tx);
-      return removed;
+      return { deleted: removed, blobKeys };
     });
+
+    for (const blob of blobKeys) await getStorageProvider().delete(blob.storageKey).catch((error) => console.error('Falha ao limpar arquivo de comentário removido.', { taskId: comment.task.id, error: error instanceof Error ? error.name : 'unknown' }));
 
     return deleted;
   }
@@ -1749,12 +1739,26 @@ export class TaskService {
       take: limit + 1,
       cursor: cursor ? { id: cursor } : undefined,
       skip: cursor ? 1 : 0,
-      include: {
-        mentions: true,
-      },
+      include: { mentions: true, attachments: true },
     });
 
-    return buildCursorResponse(comments, limit);
+    const page = buildCursorResponse(comments, limit);
+    return { ...page, data: page.data.map(toCommentDTO) };
+  }
+
+  private static async replaceCommentAttachments(commentId: string, taskId: string, ids: string[], actor: Actor, transactionClient?: Prisma.TransactionClient) {
+    if (new Set(ids).size !== ids.length || ids.length > 10) throw new AppError(422, 'ATTACHMENT_NOT_LINKABLE', 'Lista de anexos inválida.');
+    const replace = async (tx: Prisma.TransactionClient) => {
+      await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${commentId} FOR UPDATE`;
+      const comment = await tx.comment.findUnique({ where: { id: commentId }, select: { taskId: true } });
+      for (const id of [...ids].sort()) await tx.$queryRaw`SELECT "id" FROM "attachments" WHERE "id" = ${id} FOR UPDATE`;
+      const valid = await tx.attachment.findMany({ where: { id: { in: ids }, taskId, uploadedById: actor.id, isInternal: true, followUpId: null, OR: [{ commentId: null }, { commentId }] }, select: { id: true } });
+      if (!comment || comment.taskId !== taskId || valid.length !== ids.length) throw new AppError(422, 'ATTACHMENT_NOT_LINKABLE', 'Anexo não pode ser associado.');
+      await tx.attachment.updateMany({ where: { commentId, id: { notIn: ids } }, data: { commentId: null } });
+      await tx.attachment.updateMany({ where: { id: { in: ids } }, data: { commentId, isInternal: true } });
+    };
+    if (transactionClient) await replace(transactionClient);
+    else await withTransaction(replace);
   }
 
   // ==========================================

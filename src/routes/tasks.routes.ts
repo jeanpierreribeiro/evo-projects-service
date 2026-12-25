@@ -87,6 +87,7 @@ const createTimeEntrySchema = z
     description: z.string().max(1000).optional(),
     durationMinutes: z.number().int().positive('Duração em minutos deve ser positiva').max(10000),
     date: z.string().optional(),
+    columnId: z.string().optional(),
   })
   .strict();
 
@@ -100,15 +101,19 @@ const updateTimeEntrySchema = z
 
 const createCommentSchema = z
   .object({
-    content: z.string().min(1, 'Conteúdo do comentário é obrigatório').max(10000),
+    content: z.string().min(1, 'Conteúdo do comentário é obrigatório').max(50000),
     mentionUserIds: z.array(z.string()).optional(),
+    bodyFormat: z.enum(['MARKDOWN', 'HTML']).optional(),
+    attachmentIds: z.array(z.string()).optional(),
   })
   .strict();
 
 const updateCommentSchema = z
   .object({
-    content: z.string().min(1, 'Conteúdo do comentário é obrigatório').max(10000),
+    content: z.string().min(1, 'Conteúdo do comentário é obrigatório').max(50000),
     mentionUserIds: z.array(z.string()).optional(),
+    bodyFormat: z.enum(['MARKDOWN', 'HTML']).optional(),
+    attachmentIds: z.array(z.string()).optional(),
   })
   .strict();
 
@@ -783,7 +788,8 @@ export async function tasksRoutes(fastify: FastifyInstance) {
         taskId,
         parsed.data.content,
         actor,
-        parsed.data.mentionUserIds
+        parsed.data.mentionUserIds,
+        { bodyFormat: parsed.data.bodyFormat, attachmentIds: parsed.data.attachmentIds }
       );
       return reply.status(201).send({ data: comment });
     }
@@ -813,7 +819,8 @@ export async function tasksRoutes(fastify: FastifyInstance) {
         id,
         parsed.data.content,
         actor,
-        parsed.data.mentionUserIds
+        parsed.data.mentionUserIds,
+        { bodyFormat: parsed.data.bodyFormat, attachmentIds: parsed.data.attachmentIds }
       );
       return { data: updated };
     }
