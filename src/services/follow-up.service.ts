@@ -63,15 +63,16 @@ export class FollowUpService {
     return { task, column };
   }
 
-  private static async item(taskId: string, id: string, actor: Actor, write = false) {
-    const { task } = await this.task(taskId, actor, write);
+  private static async item(taskId: string, id: string, actor: Actor) {
+    const { task } = await this.task(taskId, actor);
     const item = await prisma.taskFollowUp.findFirst({ where: { id, taskId: task.id, deletedAt: null }, include });
     if (!item) throw missing();
-    if (write) {
-      const membership = await AccessService.getMembership(task.workspaceId, actor);
-      if (membership?.role !== 'ADMIN' && item.createdById !== actor.id && item.assigneeId !== actor.id) throw new ForbiddenError('Somente autoria, responsável ou ADMIN pode alterar a atividade.');
-    }
     return { task, item };
+  }
+
+  private static async assertItemWritable(workspaceId: string, item: Pick<Item, 'createdById' | 'assigneeId'>, actor: Actor) {
+    const membership = await AccessService.getMembership(workspaceId, actor);
+    if (membership?.role !== 'ADMIN' && item.createdById !== actor.id && item.assigneeId !== actor.id) throw new ForbiddenError('Somente autoria, responsável ou ADMIN pode alterar a atividade.');
   }
 
   static async list(taskId: string, actor: Actor, query: { status?: 'pending'|'done'|'all'; cursor?: string; limit?: string|number } = {}) {
@@ -122,8 +123,7 @@ export class FollowUpService {
 
   static async update(taskId: string, id: string, input: { version: number; title?: string; body?: string | null; dueAt?: string; assigneeId?: string; attachmentIds?: string[] }, actor: Actor) {
     if (Object.keys(input).every(key => key === 'version')) throw new AppError(400, 'VALIDATION_ERROR', 'Informe ao menos um campo para atualizar.');
-    const { task, item } = await this.item(taskId, id, actor, true);
-    if (item.version !== input.version) throw new VersionConflictError('Atividade modificada.', item.version);
+    const { task } = await this.item(taskId, id, actor);
     const update: Prisma.TaskFollowUpUpdateInput = { version: { increment: 1 } };
     if (input.title !== undefined) {
       const t = input.title.trim();
@@ -140,9 +140,11 @@ export class FollowUpService {
     }
     return retryTaskProjectChange(() => withTransaction(async tx => {
       const freshTask = await this.lockOpenTask(tx, taskId);
+      await AccessService.assertCan(actor, 'create_follow_up', { workspaceId: freshTask.workspaceId, projectId: freshTask.projectId });
       await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`;
-      const current = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true } });
+      const current = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true, createdById: true, assigneeId: true } });
       if (!current) throw missing();
+      await this.assertItemWritable(task.workspaceId, current, actor);
       if (current.version !== input.version) throw new VersionConflictError('Atividade modificada.', current.version);
       await tx.taskFollowUp.update({ where: { id }, data: update });
       if (input.attachmentIds !== undefined) {
@@ -156,13 +158,14 @@ export class FollowUpService {
   }
 
   static async transition(taskId: string, id: string, version: number, kind: 'complete'|'reopen', actor: Actor) {
-    const { task, item } = await this.item(taskId, id, actor, true);
-    if (item.version !== version) throw new VersionConflictError('Atividade modificada.', item.version);
+    const { task } = await this.item(taskId, id, actor);
     return retryTaskProjectChange(() => withTransaction(async tx => {
       const freshTask = await this.lockOpenTask(tx, taskId);
+      await AccessService.assertCan(actor, 'create_follow_up', { workspaceId: freshTask.workspaceId, projectId: freshTask.projectId });
       await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`;
       const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null } });
       if (!fresh) throw missing();
+      await this.assertItemWritable(task.workspaceId, fresh, actor);
       if (fresh.version !== version) throw new VersionConflictError('Atividade modificada.', fresh.version);
       if (kind === 'complete' && fresh.completedAt) throw new ConflictError('Atividade já concluída.', 'FOLLOW_UP_ALREADY_COMPLETED');
       if (kind === 'reopen' && !fresh.completedAt) throw new ConflictError('Atividade não está concluída.', 'FOLLOW_UP_NOT_COMPLETED');
@@ -176,13 +179,14 @@ export class FollowUpService {
   }
 
   static async delete(taskId: string, id: string, version: number, actor: Actor) {
-    const { task, item } = await this.item(taskId, id, actor, true);
-    if (item.version !== version) throw new VersionConflictError('Atividade modificada.', item.version);
+    const { task } = await this.item(taskId, id, actor);
     await retryTaskProjectChange(() => withTransaction(async tx => {
       const freshTask = await this.lockOpenTask(tx, taskId);
+      await AccessService.assertCan(actor, 'create_follow_up', { workspaceId: freshTask.workspaceId, projectId: freshTask.projectId });
       await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`;
-      const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true } });
+      const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true, createdById: true, assigneeId: true } });
       if (!fresh) throw missing();
+      await this.assertItemWritable(task.workspaceId, fresh, actor);
       if (fresh.version !== version) throw new VersionConflictError('Atividade modificada.', fresh.version);
       await tx.taskFollowUp.update({ where: { id }, data: { deletedAt: new Date(), version: { increment: 1 } } });
       await ActivityService.log({ workspaceId: task.workspaceId, projectId: freshTask.projectId, taskId, actor, action: 'follow_up_deleted', details: { followUpId: id } }, tx);

@@ -1699,33 +1699,47 @@ export class TaskService {
       authorId: comment.userId,
     });
 
-    const bodyFormat = options.bodyFormat ?? comment.bodyFormat;
-    if (comment.bodyFormat === 'HTML' && options.bodyFormat !== 'HTML') throw new AppError(422, 'BODY_FORMAT_REQUIRED', 'Informe bodyFormat=HTML para editar esta nota.');
-    const storedContent = content === undefined
-      ? (bodyFormat === 'HTML' ? sanitizeRichText(comment.content) : comment.content)
-      : (bodyFormat === 'HTML' ? sanitizeRichText(content) : content);
-    if (bodyFormat === 'HTML' && (storedContent.length > 50000 || countVisibleText(storedContent) > 10000)) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
-    if (bodyFormat === 'MARKDOWN' && (!storedContent.trim() || storedContent.length > 10000 || /<\/?[a-z][^>]*>/i.test(storedContent))) throw new ValidationError('Markdown inválido.');
-    const activeMembers = mentionUserIds === undefined ? [] : await prisma.workspaceMember.findMany({ where: { workspaceId: comment.task.workspaceId, userId: { in: mentionUserIds }, status: 'ACTIVE' }, select: { userId: true } });
-    const validMentionIds = mentionUserIds === undefined ? comment.mentions.map(m => m.userId) : mentionUserIds.filter(uid => activeMembers.some(m => m.userId === uid));
     let newlyAddedMentions: string[] = [];
     await retryTaskProjectChange(() => withTransaction(async (tx) => {
       const lockedTask = await lockTaskParents(tx, comment.task.id);
       await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
+      const current = await tx.comment.findFirst({
+        where: { id, taskId: comment.task.id },
+        include: { mentions: true },
+      });
+      if (!current) throw new NotFoundError('Comentário não encontrado.');
+      await AccessService.assertCan(actor, 'edit_comment', {
+        workspaceId: lockedTask.workspaceId,
+        authorId: current.userId,
+      });
+      const bodyFormat = options.bodyFormat ?? current.bodyFormat;
+      if (current.bodyFormat === 'HTML' && options.bodyFormat !== 'HTML') throw new AppError(422, 'BODY_FORMAT_REQUIRED', 'Informe bodyFormat=HTML para editar esta nota.');
+      const storedContent = content === undefined
+        ? (current.bodyFormat === 'MARKDOWN' && bodyFormat === 'HTML' ? sanitizeRichText(current.content) : undefined)
+        : (bodyFormat === 'HTML' ? sanitizeRichText(content) : content);
+      if (storedContent !== undefined && bodyFormat === 'HTML' && (storedContent.length > 50000 || countVisibleText(storedContent) > 10000)) throw new ValidationError('Conteúdo HTML inválido ou acima do limite.');
+      if (storedContent !== undefined && bodyFormat === 'MARKDOWN' && (!storedContent.trim() || storedContent.length > 10000 || /<\/?[a-z][^>]*>/i.test(storedContent))) throw new ValidationError('Markdown inválido.');
       const currentAttachments = await tx.attachment.findMany({ where: { commentId: id }, select: { id: true } });
       const currentAttachmentIds = currentAttachments.map((a) => a.id);
       const effectiveAttachmentIds = options.attachmentIds ?? currentAttachmentIds;
-      if (bodyFormat === 'HTML' && !hasVisibleText(storedContent) && effectiveAttachmentIds.length === 0) {
+      const effectiveContent = storedContent ?? current.content;
+      if (bodyFormat === 'HTML' && !hasVisibleText(effectiveContent) && effectiveAttachmentIds.length === 0) {
         throw new ValidationError('A nota precisa de texto ou anexo.');
       }
       const currentMentions = await tx.commentMention.findMany({ where: { commentId: id }, select: { userId: true } });
+      const activeMembers = mentionUserIds === undefined ? [] : await tx.workspaceMember.findMany({ where: { workspaceId: comment.task.workspaceId, userId: { in: mentionUserIds }, status: 'ACTIVE' }, select: { userId: true } });
+      const validMentionIds = mentionUserIds === undefined ? currentMentions.map(m => m.userId) : mentionUserIds.filter(uid => activeMembers.some(m => m.userId === uid));
       const existingSet = new Set(currentMentions.map(m => m.userId));
       newlyAddedMentions = validMentionIds.filter(uid => !existingSet.has(uid));
       if (mentionUserIds !== undefined) {
         await tx.commentMention.deleteMany({ where: { commentId: id, userId: { notIn: validMentionIds } } });
         if (newlyAddedMentions.length) await tx.commentMention.createMany({ data: newlyAddedMentions.map(userId => ({ commentId: id, userId })), skipDuplicates: true });
       }
-      await tx.comment.update({ where: { id }, data: { content: storedContent, bodyFormat, editedAt: new Date() } });
+      await tx.comment.update({ where: { id }, data: {
+        ...(storedContent !== undefined ? { content: storedContent } : {}),
+        ...(options.bodyFormat !== undefined ? { bodyFormat } : {}),
+        editedAt: new Date(),
+      } });
       if (options.attachmentIds !== undefined) await TaskService.replaceCommentAttachments(id, comment.task.id, options.attachmentIds, actor, tx);
       await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
       await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: lockedTask.projectId, taskId: comment.task.id, actor, action: 'comment.updated', details: { commentId: id, newlyAddedMentionsCount: newlyAddedMentions.length } }, tx);
@@ -1758,6 +1772,12 @@ export class TaskService {
     const { deleted, blobKeys } = await retryTaskProjectChange(() => withTransaction(async (tx) => {
       const lockedTask = await lockTaskParents(tx, comment.task.id);
       await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
+      const current = await tx.comment.findFirst({ where: { id, taskId: comment.task.id } });
+      if (!current) throw new NotFoundError('Comentário não encontrado.');
+      await AccessService.assertCan(actor, 'delete_comment', {
+        workspaceId: lockedTask.workspaceId,
+        authorId: current.userId,
+      });
       const blobKeys = await tx.attachment.findMany({ where: { commentId: id }, select: { storageKey: true } });
       const removed = await tx.comment.delete({ where: { id } });
       await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
