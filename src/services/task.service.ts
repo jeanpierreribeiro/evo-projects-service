@@ -2,7 +2,7 @@ import prisma from '../db/prisma.js';
 import { Priority, ApprovalStatus, RelationType, Prisma } from '@prisma/client';
 import { ActivityService } from './activity.service.js';
 import { NotificationService } from './notification.service.js';
-import { AccessService } from './access.service.js';
+import { AccessService, lockTaskParents, retryTaskProjectChange } from './access.service.js';
 import { ShareService } from './share.service.js';
 import { WorkspaceService } from './workspace.service.js';
 import { Actor } from '../types/auth.js';
@@ -534,7 +534,7 @@ export class TaskService {
           orderBy: { createdAt: 'desc' },
         },
         comments: {
-          orderBy: { createdAt: 'asc' },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           include: { mentions: true, attachments: true },
         },
         fieldValues: {
@@ -550,7 +550,10 @@ export class TaskService {
         id: comment.id, taskId: comment.taskId, userId: comment.userId, userName: comment.userName,
         userAvatar: comment.userAvatar, content: comment.content, mentions: comment.mentions,
         createdAt: comment.createdAt, updatedAt: comment.updatedAt,
-      })) };
+      })), timeEntries: (mapped.timeEntries ?? []).map((entry: any) => {
+        const { columnId, columnName, ...legacy } = entry;
+        return legacy;
+      }) };
     }
     const next = await FollowUpService.nextByTask([task!.id]);
     return { ...mapped, nextFollowUp: next.get(task!.id) ?? null };
@@ -1671,7 +1674,8 @@ export class TaskService {
     const activeMembers = mentionUserIds === undefined ? [] : await prisma.workspaceMember.findMany({ where: { workspaceId: comment.task.workspaceId, userId: { in: mentionUserIds }, status: 'ACTIVE' }, select: { userId: true } });
     const validMentionIds = mentionUserIds === undefined ? comment.mentions.map(m => m.userId) : mentionUserIds.filter(uid => activeMembers.some(m => m.userId === uid));
     let newlyAddedMentions: string[] = [];
-    await withTransaction(async (tx) => {
+    await retryTaskProjectChange(() => withTransaction(async (tx) => {
+      const lockedTask = await lockTaskParents(tx, comment.task.id);
       await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
       const currentMentions = await tx.commentMention.findMany({ where: { commentId: id }, select: { userId: true } });
       const existingSet = new Set(currentMentions.map(m => m.userId));
@@ -1683,8 +1687,8 @@ export class TaskService {
       await tx.comment.update({ where: { id }, data: { content: storedContent, bodyFormat, editedAt: new Date() } });
       if (options.attachmentIds !== undefined) await TaskService.replaceCommentAttachments(id, comment.task.id, options.attachmentIds, actor, tx);
       await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
-      await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: comment.task.projectId, taskId: comment.task.id, actor, action: 'comment.updated', details: { commentId: id, newlyAddedMentionsCount: newlyAddedMentions.length } }, tx);
-    });
+      await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: lockedTask.projectId, taskId: comment.task.id, actor, action: 'comment.updated', details: { commentId: id, newlyAddedMentionsCount: newlyAddedMentions.length } }, tx);
+    }));
 
     for (const uid of newlyAddedMentions) if (uid !== actor.id) await NotificationService.create({
       workspaceId: comment.task.workspaceId, userId: uid, taskId: comment.task.id, actorId: actor.id,
@@ -1710,15 +1714,16 @@ export class TaskService {
       authorId: comment.userId,
     });
 
-    const { deleted, blobKeys } = await prisma.$transaction(async (tx) => {
+    const { deleted, blobKeys } = await retryTaskProjectChange(() => withTransaction(async (tx) => {
+      const lockedTask = await lockTaskParents(tx, comment.task.id);
       await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${id} FOR UPDATE`;
       const blobKeys = await tx.attachment.findMany({ where: { commentId: id }, select: { storageKey: true } });
       const removed = await tx.comment.delete({ where: { id } });
       await tx.task.update({ where: { id: comment.task.id }, data: { version: { increment: 1 } } });
-      await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: comment.task.projectId,
+      await ActivityService.log({ workspaceId: comment.task.workspaceId, projectId: lockedTask.projectId,
         taskId: comment.task.id, actor, action: 'comment.deleted', details: { commentId: id } }, tx);
       return { deleted: removed, blobKeys };
-    });
+    }));
 
     for (const blob of blobKeys) await getStorageProvider().delete(blob.storageKey).catch((error) => console.error('Falha ao limpar arquivo de comentário removido.', { taskId: comment.task.id, error: error instanceof Error ? error.name : 'unknown' }));
 

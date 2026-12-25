@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../db/prisma.js';
 import { withTransaction } from '../db/tx.js';
 import { Actor } from '../types/auth.js';
-import { AccessService } from './access.service.js';
+import { AccessService, lockTaskParents, retryTaskProjectChange } from './access.service.js';
 import { ActivityService } from './activity.service.js';
 import { AppError, ConflictError, ForbiddenError, NotFoundError, VersionConflictError } from '../errors/app-error.js';
 import { buildCursorResponse, parsePaginationParams } from '../utils/pagination.js';
@@ -27,9 +27,17 @@ const dueDate = (value: string) => {
 };
 
 export class FollowUpService {
+  static async assertTaskAccess(taskId: string, actor: Actor, write = false) {
+    const { task } = await this.task(taskId, actor, write);
+    return task;
+  }
   private static async lockOpenTask(tx: Prisma.TransactionClient, taskId: string) {
-    // Follow-up mutações sempre bloqueiam task antes de follow-up/anexos; transfer e move não aguardam follow-up.
-    await tx.$queryRaw`SELECT "id" FROM "tasks" WHERE "id" = ${taskId} FOR UPDATE`;
+    try {
+      await lockTaskParents(tx, taskId);
+    } catch (error) {
+      if (error instanceof NotFoundError) throw new ConflictError('Tarefa ou projeto encerrado.', 'TASK_CLOSED');
+      throw error;
+    }
     const task = await tx.task.findUnique({ where: { id: taskId }, include: { column: { select: { id: true, name: true, isDoneColumn: true } }, project: { select: { id: true, workspaceId: true, isArchived: true, deletedAt: true, workspace: { select: { isArchived: true, deletedAt: true } } } } } });
     if (!task || task.deletedAt || task.isArchived || task.project.isArchived || task.project.deletedAt || task.project.workspace.isArchived || task.project.workspace.deletedAt) throw new ConflictError('Tarefa ou projeto encerrado.', 'TASK_CLOSED');
     return task;
@@ -39,6 +47,7 @@ export class FollowUpService {
     if (!candidate) throw new NotFoundError('Tarefa não encontrada.');
     // A autorização precede o estado apenas nestas rotas novas; externo/inativo continua mascarado.
     await AccessService.assertCan(actor, 'read_task', { workspaceId: candidate.workspaceId, projectId: candidate.projectId });
+    if (write) await AccessService.assertCan(actor, 'create_follow_up', { workspaceId: candidate.workspaceId, projectId: candidate.projectId });
     const closed = Boolean(candidate.deletedAt || candidate.isArchived || candidate.project.isArchived || candidate.project.deletedAt || candidate.project.workspace.isArchived || candidate.project.workspace.deletedAt);
     if (closed) {
       if (write) throw new ConflictError('Tarefa ou projeto encerrado.', 'TASK_CLOSED');
@@ -48,7 +57,6 @@ export class FollowUpService {
     if (write) {
       const project = await prisma.project.findUnique({ where: { id: task.projectId }, select: { isArchived: true, deletedAt: true, workspace: { select: { isArchived: true, deletedAt: true } } } });
       if (task.isArchived || task.deletedAt || project?.isArchived || project?.deletedAt || project?.workspace.isArchived || project?.workspace.deletedAt) throw new ConflictError('Tarefa ou projeto encerrado.', 'TASK_CLOSED');
-      await AccessService.assertCan(actor, 'create_follow_up', { workspaceId: task.workspaceId, projectId: task.projectId });
     }
     const column = await prisma.column.findUnique({ where: { id: task.columnId }, select: { id: true, name: true, isDoneColumn: true } });
     if (!column) throw new NotFoundError('Tarefa não encontrada.');
@@ -79,7 +87,8 @@ export class FollowUpService {
     return { ...page, data: page.data.map(dto) };
   }
 
-  static async get(taskId: string, id: string, actor: Actor) { const { item } = await this.item(taskId, id, actor); return dto(item); }
+  static async get(taskId: string, id: string, actor: Actor) { const { item } = await this.item(taskId, id, actor);
+  return dto(item); }
 
   static async create(taskId: string, input: { title: string; body?: string; dueAt: string; assigneeId?: string; attachmentIds?: string[]; completed?: boolean }, actor: Actor, transactionClient?: Prisma.TransactionClient) {
     const { task, column } = await this.task(taskId, actor, true);
@@ -95,12 +104,12 @@ export class FollowUpService {
       const actorName = 'name' in actor ? actor.name : 'Usuário';
       const item = await tx.taskFollowUp.create({ data: { workspaceId: task.workspaceId, taskId: task.id, originColumnId: fresh.column.id, originColumnName: fresh.column.name, title, body: bodyValue(input.body), dueAt: when, assigneeId: member.userId, assigneeName: member.name, createdById: actor.id, createdByName: actorName, ...(input.completed ? { completedAt: new Date(), completedById: actor.id, completedByName: actorName } : {}) }, include });
       if (input.attachmentIds?.length) await this.linkAttachments(tx, task.id, task.workspaceId, item.id, input.attachmentIds, actor.id);
-      await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor, action: 'follow_up_created', details: { followUpId: item.id, dueAt: item.dueAt.toISOString(), assigneeId: item.assigneeId } }, tx);
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: fresh.projectId, taskId: task.id, actor, action: 'follow_up_created', details: { followUpId: item.id, dueAt: item.dueAt.toISOString(), assigneeId: item.assigneeId } }, tx);
       await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
       const final = await tx.taskFollowUp.findUniqueOrThrow({ where: { id: item.id }, include });
       return dto(final);
     };
-    return transactionClient ? createInTransaction(transactionClient) : withTransaction(createInTransaction);
+    return transactionClient ? createInTransaction(transactionClient) : retryTaskProjectChange(() => withTransaction(createInTransaction));
   }
 
   private static async linkAttachments(tx: Prisma.TransactionClient, taskId: string, workspaceId: string, followUpId: string, ids: string[], uploaderId: string) {
@@ -116,44 +125,69 @@ export class FollowUpService {
     const { task, item } = await this.item(taskId, id, actor, true);
     if (item.version !== input.version) throw new VersionConflictError('Atividade modificada.', item.version);
     const update: Prisma.TaskFollowUpUpdateInput = { version: { increment: 1 } };
-    if (input.title !== undefined) { const t = input.title.trim(); if (!t || t.length > 200) throw new AppError(400, 'VALIDATION_ERROR', 'Título inválido.'); update.title = t; }
+    if (input.title !== undefined) {
+      const t = input.title.trim();
+      if (!t || t.length > 200) throw new AppError(400, 'VALIDATION_ERROR', 'Título inválido.');
+      update.title = t;
+    }
     if (input.body !== undefined) update.body = bodyValue(input.body);
     if (input.dueAt !== undefined) update.dueAt = dueDate(input.dueAt);
-    if (input.assigneeId !== undefined) { const m = await prisma.workspaceMember.findUnique({ where: { workspaceId_userId: { workspaceId: task.workspaceId, userId: input.assigneeId } }, select: { userId: true, name: true, status: true } }); if (!m || m.status !== 'ACTIVE') throw new AppError(422, 'ASSIGNEE_NOT_MEMBER', 'Responsável precisa ser membro ativo.'); update.assigneeId = m.userId; update.assigneeName = m.name; }
-    return withTransaction(async tx => {
-      await this.lockOpenTask(tx, taskId);
+    if (input.assigneeId !== undefined) {
+      const m = await prisma.workspaceMember.findUnique({ where: { workspaceId_userId: { workspaceId: task.workspaceId, userId: input.assigneeId } }, select: { userId: true, name: true, status: true } });
+      if (!m || m.status !== 'ACTIVE') throw new AppError(422, 'ASSIGNEE_NOT_MEMBER', 'Responsável precisa ser membro ativo.');
+      update.assigneeId = m.userId;
+      update.assigneeName = m.name;
+    }
+    return retryTaskProjectChange(() => withTransaction(async tx => {
+      const freshTask = await this.lockOpenTask(tx, taskId);
       await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`;
       const current = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true } });
-      if (!current) throw missing(); if (current.version !== input.version) throw new VersionConflictError('Atividade modificada.', current.version);
+      if (!current) throw missing();
+      if (current.version !== input.version) throw new VersionConflictError('Atividade modificada.', current.version);
       await tx.taskFollowUp.update({ where: { id }, data: update });
-      if (input.attachmentIds !== undefined) { await tx.attachment.updateMany({ where: { followUpId: id, id: { notIn: input.attachmentIds } }, data: { followUpId: null } }); await this.linkAttachments(tx, taskId, task.workspaceId, id, input.attachmentIds, actor.id); }
-      await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId, actor, action: 'follow_up_updated', details: { followUpId: id, fields: Object.keys(input).filter(k => k !== 'version') } }, tx);
+      if (input.attachmentIds !== undefined) {
+        await tx.attachment.updateMany({ where: { followUpId: id, id: { notIn: input.attachmentIds } }, data: { followUpId: null } });
+        await this.linkAttachments(tx, taskId, task.workspaceId, id, input.attachmentIds, actor.id);
+      }
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: freshTask.projectId, taskId, actor, action: 'follow_up_updated', details: { followUpId: id, fields: Object.keys(input).filter(k => k !== 'version') } }, tx);
       await tx.task.update({ where: { id: taskId }, data: { version: { increment: 1 } } });
       return dto(await tx.taskFollowUp.findUniqueOrThrow({ where: { id }, include }));
-    });
+    }));
   }
 
   static async transition(taskId: string, id: string, version: number, kind: 'complete'|'reopen', actor: Actor) {
     const { task, item } = await this.item(taskId, id, actor, true);
     if (item.version !== version) throw new VersionConflictError('Atividade modificada.', item.version);
-    const { column } = await this.task(taskId, actor);
-    if (kind === 'complete' && item.completedAt) throw new ConflictError('Atividade já concluída.', 'FOLLOW_UP_ALREADY_COMPLETED');
-    if (kind === 'reopen' && !item.completedAt) throw new ConflictError('Atividade não está concluída.', 'FOLLOW_UP_NOT_COMPLETED');
-    if (kind === 'reopen' && column.isDoneColumn) throw new ConflictError('Tarefa concluída não aceita atividade pendente.', 'TASK_COMPLETED');
-    return withTransaction(async tx => {
-      await this.lockOpenTask(tx, taskId);
+    return retryTaskProjectChange(() => withTransaction(async tx => {
+      const freshTask = await this.lockOpenTask(tx, taskId);
       await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`;
-      const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null } }); if (!fresh) throw missing(); if (fresh.version !== version) throw new VersionConflictError('Atividade modificada.', fresh.version);
+      const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null } });
+      if (!fresh) throw missing();
+      if (fresh.version !== version) throw new VersionConflictError('Atividade modificada.', fresh.version);
+      if (kind === 'complete' && fresh.completedAt) throw new ConflictError('Atividade já concluída.', 'FOLLOW_UP_ALREADY_COMPLETED');
+      if (kind === 'reopen' && !fresh.completedAt) throw new ConflictError('Atividade não está concluída.', 'FOLLOW_UP_NOT_COMPLETED');
+      if (kind === 'reopen' && freshTask.column.isDoneColumn) throw new ConflictError('Tarefa concluída não aceita atividade pendente.', 'TASK_COMPLETED');
       const actorName = 'name' in actor ? actor.name : 'Usuário';
       const result = await tx.taskFollowUp.update({ where: { id }, data: { version: { increment: 1 }, ...(kind === 'complete' ? { completedAt: new Date(), completedById: actor.id, completedByName: actorName } : { completedAt: null, completedById: null, completedByName: null }) }, include });
-      await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId, actor, action: kind === 'complete' ? 'follow_up_completed' : 'follow_up_reopened', details: { followUpId: id } }, tx);
-      await tx.task.update({ where: { id: taskId }, data: { version: { increment: 1 } } }); return dto(result);
-    });
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: freshTask.projectId, taskId, actor, action: kind === 'complete' ? 'follow_up_completed' : 'follow_up_reopened', details: { followUpId: id } }, tx);
+      await tx.task.update({ where: { id: taskId }, data: { version: { increment: 1 } } });
+      return dto(result);
+    }));
   }
 
   static async delete(taskId: string, id: string, version: number, actor: Actor) {
-    const { task, item } = await this.item(taskId, id, actor, true); if (item.version !== version) throw new VersionConflictError('Atividade modificada.', item.version);
-    await withTransaction(async tx => { await this.lockOpenTask(tx, taskId); await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`; const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true } }); if (!fresh) throw missing(); if (fresh.version !== version) throw new VersionConflictError('Atividade modificada.', fresh.version); await tx.taskFollowUp.update({ where: { id }, data: { deletedAt: new Date(), version: { increment: 1 } } }); await ActivityService.log({ workspaceId: task.workspaceId, projectId: task.projectId, taskId, actor, action: 'follow_up_deleted', details: { followUpId: id } }, tx); await tx.task.update({ where: { id: taskId }, data: { version: { increment: 1 } } }); });
+    const { task, item } = await this.item(taskId, id, actor, true);
+    if (item.version !== version) throw new VersionConflictError('Atividade modificada.', item.version);
+    await retryTaskProjectChange(() => withTransaction(async tx => {
+      const freshTask = await this.lockOpenTask(tx, taskId);
+      await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${id} FOR UPDATE`;
+      const fresh = await tx.taskFollowUp.findFirst({ where: { id, taskId, deletedAt: null }, select: { version: true } });
+      if (!fresh) throw missing();
+      if (fresh.version !== version) throw new VersionConflictError('Atividade modificada.', fresh.version);
+      await tx.taskFollowUp.update({ where: { id }, data: { deletedAt: new Date(), version: { increment: 1 } } });
+      await ActivityService.log({ workspaceId: task.workspaceId, projectId: freshTask.projectId, taskId, actor, action: 'follow_up_deleted', details: { followUpId: id } }, tx);
+      await tx.task.update({ where: { id: taskId }, data: { version: { increment: 1 } } });
+    }));
   }
 
   static async nextByTask(taskIds: string[]) {
@@ -173,8 +207,17 @@ export class FollowUpService {
       return { data: [], pagination: { cursor: null, hasMore: false, limit } };
     }
     const where: Prisma.TaskFollowUpWhereInput = { workspaceId: { in: workspaceIds }, assigneeId: actor.id, deletedAt: null, completedAt: null, task: { deletedAt: null, isArchived: false, column: { isDoneColumn: false }, project: { isArchived: false, deletedAt: null } } };
-    if (query.from && query.to) { const from = new Date(query.from), to = new Date(query.to); if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from > to) throw new AppError(400, 'VALIDATION_ERROR', 'Intervalo inválido.'); where.dueAt = { gte: from, lte: to }; }
-    if (query.q?.trim()) { const q = query.q.trim(); const code = q.match(/^([\w]+)-(\d+)$/); where.OR = [{ title: { contains: q, mode: 'insensitive' } }, { task: { title: { contains: q, mode: 'insensitive' } } }, { task: { project: { name: { contains: q, mode: 'insensitive' } } } }, ...(code ? [{ task: { taskNumber: Number(code[2]), project: { key: { equals: code[1], mode: 'insensitive' } } } } as Prisma.TaskFollowUpWhereInput] : /^\d+$/.test(q) ? [{ task: { taskNumber: Number(q) } } as Prisma.TaskFollowUpWhereInput] : [])]; }
+    if (query.from && query.to) {
+      const from = new Date(query.from);
+      const to = new Date(query.to);
+      if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from > to) throw new AppError(400, 'VALIDATION_ERROR', 'Intervalo inválido.');
+      where.dueAt = { gte: from, lte: to };
+    }
+    if (query.q?.trim()) {
+      const q = query.q.trim();
+      const code = q.match(/^([\w]+)-(\d+)$/);
+      where.OR = [{ title: { contains: q, mode: 'insensitive' } }, { task: { title: { contains: q, mode: 'insensitive' } } }, { task: { project: { name: { contains: q, mode: 'insensitive' } } } }, ...(code ? [{ task: { taskNumber: Number(code[2]), project: { key: { equals: code[1], mode: 'insensitive' } } } } as Prisma.TaskFollowUpWhereInput] : /^\d+$/.test(q) ? [{ task: { taskNumber: Number(q) } } as Prisma.TaskFollowUpWhereInput] : [])];
+    }
     if (cursor && !await prisma.taskFollowUp.findFirst({ where: { id: cursor, workspaceId: { in: workspaceIds } }, select: { id: true } })) throw new AppError(400, 'INVALID_CURSOR', 'Cursor inválido.');
     const rows = await prisma.taskFollowUp.findMany({ where, orderBy: [{ dueAt: 'asc' }, { id: 'asc' }], take: limit + 1, cursor: cursor ? { id: cursor } : undefined, skip: cursor ? 1 : 0, include: { ...include, task: { include: { project: true, column: true } } } });
     const page = buildCursorResponse(rows, limit);

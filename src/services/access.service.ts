@@ -1,7 +1,33 @@
 import prisma from '../db/prisma.js';
 import { Actor, WorkspaceRoleType } from '../types/auth.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../errors/app-error.js';
-import { WorkspaceRole } from '@prisma/client';
+import { ConflictError, ForbiddenError, NotFoundError, VersionConflictError } from '../errors/app-error.js';
+import { Prisma, WorkspaceRole } from '@prisma/client';
+
+class TaskProjectChanged extends Error {}
+
+// A transferência pode trocar o projeto entre a leitura e as travas.
+export async function retryTaskProjectChange<T>(action: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!(error instanceof TaskProjectChanged)) throw error;
+    }
+  }
+  throw new VersionConflictError('A tarefa mudou de projeto durante a operação.');
+}
+
+export async function lockTaskParents(tx: Prisma.TransactionClient, taskId: string) {
+  const initial = await tx.task.findUnique({ where: { id: taskId }, select: { workspaceId: true, projectId: true } });
+  if (!initial) throw new NotFoundError('Tarefa não encontrada.');
+  // Ordem comum: workspace, projeto da tarefa, tarefa, item e anexos.
+  await tx.$queryRaw`SELECT "id" FROM "workspaces" WHERE "id" = ${initial.workspaceId} FOR SHARE`;
+  await tx.$queryRaw`SELECT "id" FROM "projects" WHERE "id" = ${initial.projectId} FOR SHARE`;
+  await tx.$queryRaw`SELECT "id" FROM "tasks" WHERE "id" = ${taskId} FOR UPDATE`;
+  const current = await tx.task.findUniqueOrThrow({ where: { id: taskId }, select: { projectId: true, workspaceId: true } });
+  if (current.projectId !== initial.projectId || current.workspaceId !== initial.workspaceId) throw new TaskProjectChanged();
+  return current;
+}
 
 export interface AccessCheckContext {
   workspaceId: string;

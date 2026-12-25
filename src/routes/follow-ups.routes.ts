@@ -4,7 +4,7 @@ import { authMiddleware } from '../middlewares/auth.middleware.js';
 import { FollowUpService } from '../services/follow-up.service.js';
 import { AppError, ConflictError, ValidationError } from '../errors/app-error.js';
 import { IdempotencyService } from '../services/idempotency.service.js';
-import { AccessService } from '../services/access.service.js';
+import { retryTaskProjectChange } from '../services/access.service.js';
 
 const create = z.object({ title: z.string().min(1).max(200), body: z.string().max(50000).optional(), dueAt: z.string(), assigneeId: z.string().optional(), attachmentIds: z.array(z.string()).optional(), completed: z.boolean().optional() }).strict();
 const update = z.object({ version: z.number().int().positive(), title: z.string().min(1).max(200).optional(), body: z.string().max(50000).nullable().optional(), dueAt: z.string().optional(), assigneeId: z.string().optional(), attachmentIds: z.array(z.string()).optional() }).strict();
@@ -22,10 +22,10 @@ export async function followUpsRoutes(fastify: FastifyInstance) {
     const rawKey = request.headers['idempotency-key'];
     if (Array.isArray(rawKey) || (rawKey !== undefined && (!rawKey.trim() || rawKey.length > 200))) throw new AppError(400, 'IDEMPOTENCY_KEY_INVALID', 'Idempotency-Key deve ter de 1 a 200 caracteres.');
     if (!rawKey) return reply.status(201).send({ data: await FollowUpService.create(p.taskId, input, request.actor!) });
-    const task = await AccessService.getAuthorizedTask(p.taskId, request.actor!, 'create_follow_up');
+    const task = await FollowUpService.assertTaskAccess(p.taskId, request.actor!, true);
     const scope = IdempotencyService.buildScopeKey(request.actor!.id, task.workspaceId, `create_follow_up:${p.taskId}`, rawKey);
     try {
-      const result = await IdempotencyService.runIdempotent(scope, input, async tx => ({ statusCode: 201, result: { data: await FollowUpService.create(p.taskId, input, request.actor!, tx) } }), { redact: response => ({ data: { id: (response as any).data.id } }) });
+      const result = await retryTaskProjectChange(() => IdempotencyService.runIdempotent(scope, input, async tx => ({ statusCode: 201, result: { data: await FollowUpService.create(p.taskId, input, request.actor!, tx) } }), { redact: response => ({ data: { id: (response as any).data.id } }) }));
       if (result.fromCache) {
         const old = result.result.data as any;
         return reply.status(result.statusCode).send({ data: await FollowUpService.get(p.taskId, old.id, request.actor!) });

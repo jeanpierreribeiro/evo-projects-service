@@ -291,6 +291,10 @@ export class TransferService {
     const oldDisplayCode = `${sourceProject.key}-${task.taskNumber}`;
 
     const updatedTask = await withTransaction(async (tx) => {
+      // Ordem única compartilhada com atividades: workspace, projetos, tarefa.
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT "id" FROM "workspaces" WHERE "id" = ${task.workspaceId} FOR SHARE`;
+      }
       // Bloqueio determinístico dos dois projetos para evitar deadlocks
       const [firstLock, secondLock] = [task.projectId, targetProjectId].sort();
       if (typeof (tx as any).$executeRawUnsafe === 'function') {
@@ -304,6 +308,9 @@ export class TransferService {
             secondLock
           );
         }
+      }
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT "id" FROM "tasks" WHERE "id" = ${task.id} FOR UPDATE`;
       }
 
       // Incrementa taskCounter do projeto de destino

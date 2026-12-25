@@ -1,4 +1,12 @@
 import sanitizeHtml from 'sanitize-html';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const localRequire = createRequire(import.meta.url);
+const sanitizeRequire = createRequire(localRequire.resolve('sanitize-html'));
+const htmlParserRequire = createRequire(sanitizeRequire.resolve('htmlparser2'));
+const entitiesModule = await import(pathToFileURL(htmlParserRequire.resolve('entities')).href) as { decodeHTML: (value: string) => string };
+const decodeEntities = entitiesModule.decodeHTML;
 
 const ALLOWED_TAGS = ['p', 'br', 'ul', 'ol', 'li', 'strong', 'b', 'em', 'i', 'code', 'a'];
 
@@ -23,18 +31,6 @@ export function sanitizeRichText(value: string): string {
   return sanitizeHtml(value, options);
 }
 
-function decodeEntities(value: string): string {
-  const known: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&nbsp;': ' ' };
-  return value.replace(/&(#(?:x[\da-f]+|\d+)|[a-z][\da-z]+);/gi, entity => {
-    const decoded = known[entity.toLowerCase()];
-    if (decoded !== undefined) return decoded;
-    const numeric = entity.match(/^&#(?:x([\da-f]+)|(\d+));$/i);
-    if (!numeric) return entity;
-    const point = numeric[1] ? Number.parseInt(numeric[1], 16) : Number.parseInt(numeric[2]!, 10);
-    return Number.isFinite(point) && point <= 0x10ffff ? String.fromCodePoint(point) : entity;
-  });
-}
-
 export function richTextToPlainText(value: string): string {
   return decodeEntities(sanitizeRichText(value)
     .replace(/<(?:p|li|ul|ol|br)\b[^>]*>/gi, '\n')
@@ -42,13 +38,36 @@ export function richTextToPlainText(value: string): string {
 }
 
 export function markdownToPlainText(value: string): string {
-  return decodeEntities(value
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  return decodeEntities(stripMarkdownLinks(value)
     .replace(/<https?:\/\/[^>]+>/gi, '')
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gm, '')
     .replace(/[*_~`]/g, '')
     .replace(/\n{3,}/g, '\n\n').trim());
+}
+
+function stripMarkdownLinks(value: string): string {
+  let result = '';
+  for (let index = 0; index < value.length;) {
+    const image = value.startsWith('![', index);
+    const labelStart = index + (image ? 2 : 1);
+    if ((!image && value[index] !== '[') || labelStart >= value.length) {
+      result += value[index++];
+      continue;
+    }
+    const labelEnd = value.indexOf('](', labelStart);
+    if (labelEnd < 0) { result += value[index++]; continue; }
+    let depth = 1;
+    let cursor = labelEnd + 2;
+    for (; cursor < value.length && depth > 0; cursor++) {
+      if (value[cursor] === '\\') { cursor++; continue; }
+      if (value[cursor] === '(') depth++;
+      else if (value[cursor] === ')') depth--;
+    }
+    if (depth !== 0) { result += value[index++]; continue; }
+    result += value.slice(labelStart, labelEnd);
+    index = cursor;
+  }
+  return result;
 }
 
 /** Conta o texto que sobra depois de remover marcas e conteúdo ativo. */

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import prisma from '../db/prisma.js';
-import { AccessService } from './access.service.js';
+import { AccessService, lockTaskParents, retryTaskProjectChange } from './access.service.js';
 import { ActivityService } from './activity.service.js';
 import { getStorageProvider } from '../storage/index.js';
 import { validateFileBuffer } from '../utils/file-validator.js';
@@ -103,23 +103,25 @@ export class AttachmentService {
     // Criação no banco de dados
     let attachment;
     try {
-      attachment = await withTransaction(async (tx) => {
-        await tx.$queryRaw`SELECT "id" FROM "tasks" WHERE "id" = ${task.id} FOR UPDATE`;
+      attachment = await retryTaskProjectChange(() => withTransaction(async (tx) => {
+        const lockedTask = await lockTaskParents(tx, task.id);
         if (commentId) {
+          await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${commentId} FOR UPDATE`;
           const row = await tx.comment.findFirst({ where: { id: commentId, taskId }, select: { userId: true } });
           const member = await AccessService.getMembership(task.workspaceId, actor);
-          if (!row || (row.userId !== actor.id && member?.role !== 'ADMIN')) throw new ValidationError('Comentário não pode receber este anexo.');
-          await tx.$queryRaw`SELECT "id" FROM "comments" WHERE "id" = ${commentId} FOR UPDATE`;
+          if (!row) throw new NotFoundError('Comentário não encontrado.');
+          if (row.userId !== actor.id && member?.role !== 'ADMIN') throw new ForbiddenError('Somente autoria ou ADMIN pode anexar ao comentário.');
           const count = await tx.attachment.count({ where: { commentId } });
-          if (count >= 10) throw new ValidationError('Uma nota aceita no máximo 10 anexos.');
+          if (count >= 10) throw new AppError(422, 'ATTACHMENT_NOT_LINKABLE', 'Uma nota aceita no máximo 10 anexos.');
         }
         if (followUpId) {
           await tx.$queryRaw`SELECT "id" FROM "task_follow_ups" WHERE "id" = ${followUpId} FOR UPDATE`;
           const row = await tx.taskFollowUp.findFirst({ where: { id: followUpId, taskId, deletedAt: null }, select: { createdById: true, assigneeId: true } });
           const member = await AccessService.getMembership(task.workspaceId, actor);
-          if (!row || (row.createdById !== actor.id && row.assigneeId !== actor.id && member?.role !== 'ADMIN')) throw new ValidationError('Atividade não pode receber este anexo.');
+          if (!row) throw new NotFoundError('Atividade não encontrada.');
+          if (row.createdById !== actor.id && row.assigneeId !== actor.id && member?.role !== 'ADMIN') throw new ForbiddenError('Somente autoria, responsável ou ADMIN pode anexar à atividade.');
           const count = await tx.attachment.count({ where: { followUpId } });
-          if (count >= 10) throw new ValidationError('Uma atividade aceita no máximo 10 anexos.');
+          if (count >= 10) throw new AppError(422, 'ATTACHMENT_NOT_LINKABLE', 'Uma atividade aceita no máximo 10 anexos.');
         }
         const created = await tx.attachment.create({
           data: {
@@ -137,14 +139,14 @@ export class AttachmentService {
           },
         });
         await ActivityService.log({
-          workspaceId: task.workspaceId, projectId: task.projectId, taskId: task.id, actor,
+          workspaceId: task.workspaceId, projectId: lockedTask.projectId, taskId: task.id, actor,
           action: 'attachment.uploaded',
           details: { attachmentId: created.id, ...(created.isInternal ? {} : { filename: created.filename }), sizeBytes: created.sizeBytes,
             mimeType: created.mimeType, isCommentAttachment: Boolean(commentId) },
         }, tx);
         await tx.task.update({ where: { id: task.id }, data: { version: { increment: 1 } } });
         return created;
-      });
+      }));
     } catch (error) {
       await getStorageProvider().delete(storageKey).catch(() => {});
       throw error;
@@ -330,6 +332,7 @@ export class AttachmentService {
         AND: [{ OR: [
           { isInternal: false },
           { commentId: { not: null } },
+          { followUpId: { not: null } },
           ...(membership?.role === 'ADMIN' ? [{ isInternal: true, commentId: null, followUpId: null }] : []),
           { uploadedById: actor.id },
         ] }, { OR: [{ followUpId: null }, { followUp: { is: { deletedAt: null } } }] }],

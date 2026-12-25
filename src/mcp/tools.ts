@@ -391,7 +391,7 @@ export async function executeMcpTool(name: string, args: Record<string, any>, ac
       }
 
       const task = await TaskService.getTask(args.taskId, actor,
-        actor.type === 'service' ? 'mcp_get_task' : 'read_task');
+        'mcp_get_task');
       if (!task) throw new NotFoundError(`Tarefa ${args.taskId} não encontrada.`);
       // MCP mantém o contrato anterior: os campos adicionados para follow-ups e notas ricas
       // pertencem à API HTTP e não ampliam a projeção de ferramentas.
