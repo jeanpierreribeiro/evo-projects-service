@@ -225,6 +225,6 @@ export class FollowUpService {
     if (cursor && !await prisma.taskFollowUp.findFirst({ where: { id: cursor, workspaceId: { in: workspaceIds } }, select: { id: true } })) throw new AppError(400, 'INVALID_CURSOR', 'Cursor inválido.');
     const rows = await prisma.taskFollowUp.findMany({ where, orderBy: [{ dueAt: 'asc' }, { id: 'asc' }], take: limit + 1, cursor: cursor ? { id: cursor } : undefined, skip: cursor ? 1 : 0, include: { ...include, task: { include: { project: true, column: true } } } });
     const page = buildCursorResponse(rows, limit);
-    return { ...page, data: page.data.map((item: any) => ({ ...dto(item), task: { id: item.task.id, taskNumber: item.task.taskNumber, title: item.task.title, projectId: item.task.projectId, projectName: item.task.project.name, columnId: item.task.columnId, columnName: item.task.column.name, isDoneColumn: item.task.column.isDoneColumn } })) };
+    return { ...page, data: page.data.map((item: any) => ({ ...dto(item), task: { id: item.task.id, taskNumber: item.task.taskNumber, displayCode: `${item.task.project.key || 'PROJ'}-${item.task.taskNumber}`, title: item.task.title, projectId: item.task.projectId, projectName: item.task.project.name, columnId: item.task.columnId, columnName: item.task.column.name, isDoneColumn: item.task.column.isDoneColumn } })) };
   }
 }

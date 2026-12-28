@@ -32,5 +32,7 @@ describe('GET /me/follow-ups por HTTP e banco', () => {
     expect(second.statusCode).toBe(200); expect(second.json().data).toHaveLength(1); expect(second.json().pagination.hasMore).toBe(false);
     const filtered = await app.inject({ method: 'GET', url: '/api/v1/projects/me/follow-ups?q=Alfa', headers });
     expect(filtered.json().data.map((row: any) => row.title)).toEqual(['Alfa']);
+    const task = await prisma.task.findUniqueOrThrow({ where: { id: taskId }, select: { taskNumber: true, project: { select: { key: true } } } });
+    expect(first.json().data[0].task.displayCode).toBe(`${task.project.key || 'PROJ'}-${task.taskNumber}`);
   });
 });
