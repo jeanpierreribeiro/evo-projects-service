@@ -27,15 +27,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Verificação antes do build: typecheck pelo script "build" (prisma generate
-  # + tsc) e as suítes de teste que não precisam de banco.
-  # O script "test" completo (pnpm test) precisa de um Postgres de
-  # desenvolvimento já populado — as suítes de integração leem o workspace
-  # "operacao-principal", que não existe num banco vazio. Essas suítes ficam
-  # de fora aqui e continuam rodando localmente (ver HANDOFF).
+  # Typecheck e suíte completa com serviços e dados de teste.
   test:
     name: Typecheck e testes
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Valores de teste, iguais aos usados pela configuração do Vitest.
+    env:
+      DATABASE_URL: postgresql://postgres:evoai_dev_password@localhost:55434/evo_community?schema=projects
+      REDIS_URL: redis://localhost:6379
+    services:
+      postgres:
+        image: postgres:16-alpine
+        ports:
+          - 55434:5432
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: evoai_dev_password
+          POSTGRES_DB: evo_community
+        options: >-
+          --health-cmd "pg_isready -U postgres -d evo_community"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,10 +82,17 @@ jobs:
       - name: Typecheck (prisma generate + tsc)
         run: pnpm run build
 
-      - name: Testes sem banco
-        run: |
-          pnpm exec vitest run \
-            --exclude 'test/{attachments,column-reorder-concurrency,crm-resolution,custom-fields-time-metrics,dates-timezone-estimates,idempotency-general,labels-columns-numbering,lifecycle-transfer,mcp-server,member-admin-concurrency,public-shares,relations-cycle-detection,task-version-concurrency,transactional-audit-rollback}.test.ts'
+      - name: Migrações em banco vazio
+        run: pnpm exec prisma migrate deploy
+
+      - name: Migrações iguais ao esquema
+        run: pnpm exec prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code
+
+      - name: Dados de teste
+        run: pnpm exec prisma db execute --file test/seed/projects-test-db.sql --schema prisma/schema.prisma
+
+      - name: Suíte completa
+        run: pnpm exec vitest run
 
   build:
     name: Build e push (linux/amd64)
