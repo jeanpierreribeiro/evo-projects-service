@@ -29,7 +29,7 @@ describe('sincronização de etiquetas ao renomear e excluir', () => {
       { workspaceId, userId: admin.id, email: admin.email, name: admin.name, role: 'ADMIN', status: 'ACTIVE' },
       { workspaceId, userId: member.id, email: member.email, name: member.name, role: 'MEMBER', status: 'ACTIVE' },
     ] });
-    const project = await ProjectService.createProject(workspaceId, { name: `Projeto PJ35 ${RUN}`, key: `P${RUN.slice(-5)}` }, { type: 'user', ...admin });
+    const project = await ProjectService.createProject(workspaceId, { name: `Projeto PJ35 ${RUN}`, key: `P${RUN.slice(-5).toUpperCase()}` }, { type: 'user', ...admin });
     projectId = project.id;
     app = buildApp(); await app.ready();
     const adminToken = await createTestJwt({ sub: admin.id, email: admin.email, name: admin.name });

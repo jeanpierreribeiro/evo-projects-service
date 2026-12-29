@@ -102,13 +102,15 @@ describe('E3.5-d / T20 - Idempotência Geral (IdempotencyService)', () => {
 
   it('deve reutilizar uma chave expirada mesmo quando o novo corpo é diferente', async () => {
     const scopeKey = `test-idem:${Date.now()}:expired-mismatch`;
+    const expiresAt = new Date(Date.now() - 1000);
     await prisma.idempotencyRecord.create({
       data: {
         scopeKey,
         requestHash: 'hash-antigo',
         statusCode: 201,
         responseJson: { id: 'resultado-antigo' },
-        expiresAt: new Date(Date.now() - 1000),
+        createdAt: new Date(expiresAt.getTime() - 1000),
+        expiresAt,
       },
     });
 

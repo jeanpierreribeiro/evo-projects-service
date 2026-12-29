@@ -23,7 +23,7 @@ let token: string;
 
 async function createTask(title: string, columnId = todoId) {
   return prisma.task.create({ data: {
-    taskNumber: Math.floor(Math.random() * 1000000), workspaceId, projectId, columnId,
+    taskNumber: Math.floor(Math.random() * 1000000) + 1, workspaceId, projectId, columnId,
     title, position: 0,
   } });
 }
@@ -43,7 +43,7 @@ describe('completedAt', () => {
       workspaceId, userId: actor.id, email: actor.email, name: actor.name, role: 'ADMIN', status: 'ACTIVE',
     } });
     const project = await prisma.project.create({ data: {
-      workspaceId, name: `Projeto PJ20 ${RUN}`, slug: `pj20-${RUN}`, key: `J${RUN.slice(-5)}`,
+      workspaceId, name: `Projeto PJ20 ${RUN}`, slug: `pj20-${RUN}`, key: `J${RUN.slice(-5).toUpperCase()}`,
     } });
     projectId = project.id;
     const todo = await prisma.column.create({ data: { projectId, name: 'A fazer', position: 0 } });

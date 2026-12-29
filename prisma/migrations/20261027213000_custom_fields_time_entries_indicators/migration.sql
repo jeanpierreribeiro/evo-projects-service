@@ -1,6 +1,7 @@
 -- AlterTable
 ALTER TABLE "custom_fields" ADD COLUMN     "isPublicEligible" BOOLEAN NOT NULL DEFAULT false,
-ADD COLUMN     "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+-- O baseline já pode ter criado updatedAt em custom_fields.
+ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 DROP COLUMN "options",
 ADD COLUMN     "options" JSONB DEFAULT '[]';
 
