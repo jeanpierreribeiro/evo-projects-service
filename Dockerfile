@@ -35,6 +35,8 @@ COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/dist ./dist
 
 RUN chown -R appuser:appgroup /app
+# O volume novo herda o dono desta pasta da imagem.
+RUN mkdir -p /data/uploads && chown appuser:appgroup /data/uploads
 USER appuser
 
 EXPOSE 3003
@@ -42,4 +44,5 @@ EXPOSE 3003
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -f http://127.0.0.1:3003/health || exit 1
 
-CMD ["sh", "-c", "npx prisma db push --skip-generate && node dist/server.js"]
+# A migração roda no job dedicado (`npx prisma migrate deploy`), como no Processos.
+CMD ["node", "dist/server.js"]
