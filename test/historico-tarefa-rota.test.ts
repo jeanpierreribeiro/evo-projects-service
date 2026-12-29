@@ -25,11 +25,11 @@ describe('GET /tasks/:taskId/activities', () => {
     for (const [person, role] of [[admin, 'ADMIN'], [viewer, 'VIEWER']] as const) {
       await prisma.workspaceMember.create({ data: { workspaceId, userId: person.id, email: person.email, name: person.name, role, status: 'ACTIVE' } });
     }
-    const project = await prisma.project.create({ data: { workspaceId, name: `Projeto ${RUN}`, slug: `projeto-${RUN}`, key: `J${RUN.slice(-5)}` } });
+    const project = await prisma.project.create({ data: { workspaceId, name: `Projeto ${RUN}`, slug: `projeto-${RUN}`, key: `J${RUN.slice(-5).toUpperCase()}` } });
     const column = await prisma.column.create({ data: { projectId: project.id, name: 'A fazer', position: 0 } });
-    const task = await prisma.task.create({ data: { workspaceId, projectId: project.id, columnId: column.id, title: 'Tarefa histórica', taskNumber: Math.floor(Math.random() * 1000000), position: 0 } });
+    const task = await prisma.task.create({ data: { workspaceId, projectId: project.id, columnId: column.id, title: 'Tarefa histórica', taskNumber: Math.floor(Math.random() * 1000000) + 1, position: 0 } });
     taskId = task.id;
-    const otherTask = await prisma.task.create({ data: { workspaceId, projectId: project.id, columnId: column.id, title: 'Outra tarefa', taskNumber: Math.floor(Math.random() * 1000000), position: 1 } });
+    const otherTask = await prisma.task.create({ data: { workspaceId, projectId: project.id, columnId: column.id, title: 'Outra tarefa', taskNumber: Math.floor(Math.random() * 1000000) + 1, position: 1 } });
     await prisma.activity.createMany({ data: [
       { workspaceId, projectId: project.id, taskId, userId: admin.id, userName: admin.name, action: 'updated_task', details: { changes: [{ field: 'title' }] }, createdAt: new Date('2026-12-10T10:00:00Z') },
       { workspaceId, projectId: project.id, taskId, userId: viewer.id, userName: viewer.name, action: 'subtask.created', details: { title: 'Item' }, createdAt: new Date('2026-12-11T10:00:00Z') },

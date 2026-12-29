@@ -40,11 +40,11 @@ describe('preferências pessoais do projeto', () => {
       { workspaceId: outsideWorkspaceId, userId: people.other.id, email: people.other.email, name: people.other.name, role: 'ADMIN', status: 'ACTIVE' },
     ] });
     const project = await prisma.project.create({ data: {
-      workspaceId, name: `Projeto PJ34S ${RUN}`, slug: `pj34s-${RUN}`, key: `P${RUN.slice(-5)}`,
+      workspaceId, name: `Projeto PJ34S ${RUN}`, slug: `pj34s-${RUN}`, key: `P${RUN.slice(-5).toUpperCase()}`,
     } });
     projectId = project.id;
     const otherProject = await prisma.project.create({ data: {
-      workspaceId, name: `Outro projeto PJ34S ${RUN}`, slug: `pj34s-outro-${RUN}`, key: `Q${RUN.slice(-5)}`,
+      workspaceId, name: `Outro projeto PJ34S ${RUN}`, slug: `pj34s-outro-${RUN}`, key: `Q${RUN.slice(-5).toUpperCase()}`,
     } });
     otherProjectId = otherProject.id;
     columnId = (await prisma.column.create({ data: { projectId, name: 'A fazer' } })).id;
